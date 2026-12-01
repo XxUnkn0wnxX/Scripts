@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import pty
+import select
 import shlex
 import shutil
 import signal
@@ -40,6 +42,37 @@ class Installation:
             text=True,
             timeout=10,
         )
+
+    def terminal(self, command: str, reply: str = "") -> subprocess.CompletedProcess[str]:
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen(
+                [ZSH, "-fc", command],
+                cwd=self.root,
+                env=self.env,
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=slave,
+                text=True,
+            ) as process:
+                if reply:
+                    os.write(master, reply.encode())
+                transcript = bytearray()
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    ready, _, _ = select.select([master], [], [], 0.05)
+                    if ready:
+                        transcript.extend(os.read(master, 4096))
+                    elif process.poll() is not None:
+                        stdout, _ = process.communicate(timeout=1)
+                        return subprocess.CompletedProcess(
+                            process.args, process.returncode, stdout, transcript.decode(),
+                        )
+                process.kill()
+                raise subprocess.TimeoutExpired(process.args, 10, stderr=transcript.decode())
+        finally:
+            os.close(slave)
+            os.close(master)
 
 
 @pytest.fixture
@@ -89,10 +122,118 @@ def assert_success(result: subprocess.CompletedProcess[str]) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_terminal_alias_picker_filters_top_level_files(installation: Installation) -> None:
+    app = installation.app
+    (app / "Alpha Factory.sfmd").write_bytes(b"first project")
+    (app / "Beta.SFMD").write_bytes(b"second project")
+    (app / "Unrelated.txt").touch()
+    (app / "temp_save.sfmd").touch()
+    (app / "sync_save.sfmd").touch()
+    (app / "Directory.sfmd").mkdir()
+    backups = app / "backup_saves"
+    backups.mkdir()
+    (backups / "Old Backup.sfmd").touch()
+    subfolder = app / "subfolder"
+    subfolder.mkdir()
+    (subfolder / "Nested Export.sfmd").touch()
+
+    alias_target = shlex.quote(str(installation.script))
+    result = installation.terminal(f"alias smod={shlex.quote(alias_target)}\neval smod", "2\n")
+    assert_success(result)
+    assert "1) Alpha Factory.sfmd" in result.stderr
+    assert "2) Beta.SFMD" in result.stderr
+    for excluded in (
+        "Unrelated.txt", "Directory.sfmd", "Old Backup.sfmd", "Nested Export.sfmd",
+        "temp_save.sfmd", "sync_save.sfmd",
+    ):
+        assert excluded not in result.stderr
+    assert (app / ".Beta/save.sfmd").read_bytes() == b"second project"
+    assert not (app / ".Alpha Factory").exists()
+    assert not (installation.root / "updater-called").exists()
+
+
+def test_terminal_enter_resumes_most_recent_session_with_missing_export(installation: Installation) -> None:
+    external_dir = installation.root / "External saves"
+    external_dir.mkdir()
+    source = external_dir / "Vanishing Factory.sfmd"
+    source.write_bytes(b"previous export")
+    assert_success(installation.run("--debug", source))
+    assert_success(installation.run("--debug", "Older Factory.sfmd"))
+
+    project = installation.app / ".Vanishing Factory"
+    working_save = project / "save.sfmd"
+    working_save.write_bytes(b"latest working autosave")
+    external_dir.rename(installation.root / "Moved saves")
+    os.utime(installation.app / "modeler.pid", (1000, 1000))
+    os.utime(installation.app / ".Older Factory/Older Factory.pid", (1001, 1001))
+    os.utime(project / "Vanishing Factory.pid", (1002, 1002))
+
+    command = f"{shlex.quote(str(installation.script))} --debug"
+    result = installation.terminal(command, "\n")
+    assert_success(result)
+    assert "Enter: Vanishing Factory.sfmd" in result.stderr
+    assert "Vanishing Factory" in result.stdout
+    assert "DEBUG (attached, logging)" in result.stdout
+    assert working_save.read_bytes() == b"latest working autosave"
+    assert not (installation.root / "updater-called").exists()
+
+    (installation.app / "modeler.pid").unlink()
+    result = installation.terminal(command, "\n")
+    assert_success(result)
+    assert "Enter: Vanishing Factory.sfmd" in result.stderr
+
+    # Selecting 0 opens the original session. Its higher launch timestamp then
+    # makes it the next blank selection even with named autosaves available.
+    result = installation.terminal(command, "0\n")
+    assert_success(result)
+    assert (installation.root / "updater-called").exists()
+    result = installation.terminal(command, "\n")
+    assert_success(result)
+    assert "Enter: default autosave" in result.stderr
+    assert Path((installation.app / ".test-cwd").read_text().strip()) == installation.app.resolve()
+
+
+def test_terminal_no_history_uses_default_and_keeps_flag_behavior(installation: Installation) -> None:
+    launcher = shlex.quote(str(installation.script))
+    result = installation.terminal(f"{launcher} --debug", "99\nq\n")
+    assert_success(result)
+    assert "Enter a listed number" in result.stderr
+    assert not (installation.app / ".test-java-pid").exists()
+
+    help_result = installation.terminal(f"{launcher} --help")
+    assert_success(help_result)
+    assert "Open project [" not in help_result.stderr
+    assert not (installation.root / "updater-called").exists()
+
+    result = installation.terminal(f"{launcher} --debug", "\n")
+    assert_success(result)
+    assert "Enter: default autosave" in result.stderr
+    assert (installation.app / "save.sfmd").read_bytes() == b"main autosave"
+    (installation.root / "updater-called").unlink()
+
+    source = installation.root / "Project outside Modeler.sfmd"
+    source.write_bytes(b"project outside the installation")
+    result = installation.terminal(f"{launcher} --debug {shlex.quote(str(source))}")
+    assert_success(result)
+    assert "Open project [" not in result.stderr
+    assert not (installation.root / "updater-called").exists()
+
+    result = installation.terminal(f"{launcher} --debug --fupdate")
+    assert_success(result)
+    assert "Open project [" not in result.stderr
+    assert "Force update: yes" in result.stdout
+    assert (installation.root / "updater-called").exists()
+
+
 def test_default_debug_java_flags_and_exit_status(installation: Installation) -> None:
     help_result = installation.run("--help")
     assert_success(help_result)
     assert "--debug" in help_result.stdout and "--fupdate" in help_result.stdout
+    assert help_result.stdout.count("--help") == 1
+    assert all(not line.lstrip().startswith("-h ") for line in help_result.stdout.splitlines())
+    short_help = installation.run("-h")
+    assert_success(short_help)
+    assert short_help.stdout == help_result.stdout
     unknown = installation.run("--unknown")
     assert unknown.returncode != 0
     assert "Unknown argument" in unknown.stderr
@@ -212,13 +353,17 @@ esac
 """
     )
 
+    installation.app.rename(installation.root / "original fixture")
     jar = installation.app / "modeler.jar"
-    jar.unlink()
-    initial = installation.run("--debug")
+    initial = installation.terminal(f"{shlex.quote(str(installation.script))} --debug", "\n")
     assert_success(initial)
+    assert "Enter: default autosave" in initial.stderr
     assert "Forcing a fresh updater download" in initial.stderr
     assert request_log.read_text().splitlines() == ["page", "metadata", "probe", "download"]
     assert jar.read_bytes() == b"downloaded fixture JAR"
+    assert (installation.app / "updater/satisfactory-modeler.zip").is_file()
+    assert (installation.app / ".SMU_conf").is_file()
+    (installation.app / "save.sfmd").write_bytes(b"main autosave")
 
     jar.write_bytes(b"local replacement")
     request_log.write_text("")

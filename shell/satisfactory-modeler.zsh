@@ -4,6 +4,7 @@
 # Default: launches DETACHED so Terminal can be closed immediately.
 # --debug: runs in foreground with full logging to this terminal.
 # --fupdate: force-download the latest satisfactory-modeler.zip and extract it first.
+# Without a filename, Terminal offers a project picker. Enter resumes the last session.
 # Pass a .sfmd filename to open a project with its own autosave.
 
 set -euo pipefail
@@ -62,6 +63,65 @@ normalize_etag() {
   print -r -- "${raw_etag}"
 }
 
+select_project() {
+  local last_pid="${APP_DIR}/modeler.pid"
+  local last_name="" last_file="" default_label="default autosave"
+  local marker workspace name pid_file source_file
+  local -a projects=()
+  local file choice index
+
+  # Existing PID files record the order in which sessions were launched.
+  for marker in "${APP_DIR}"/.*/.project-source(N.); do
+    workspace="${marker:h}"
+    name="${workspace:t}"
+    name="${name#.}"
+    pid_file="${workspace}/${name}.pid"
+    if [[ ! -L "${workspace}" && ! -L "${pid_file}" && -f "${workspace}/.initialized" &&
+          -f "${pid_file}" && ( ! -f "${last_pid}" || "${pid_file}" -nt "${last_pid}" ) ]]; then
+      source_file="$(<"${marker}")"
+      if [[ "${source_file}" == /* ]]; then
+        last_pid="${pid_file}"
+        last_name="${name}"
+        last_file="${source_file}"
+        default_label="${name}.sfmd"
+      fi
+    fi
+  done
+
+  for file in "${APP_DIR}"/*.[sS][fF][mM][dD](DN-.); do
+    case "${file:t:l}" in
+      save.sfmd|temp_save.sfmd|sync_save.sfmd) continue ;;
+    esac
+    projects+=("${file}")
+  done
+
+  print -u2 -- "Satisfactory Modeler projects"
+  print -u2 -- "  0) Default autosave (save.sfmd)"
+  for (( index = 1; index <= ${#projects}; index++ )); do
+    print -ru2 -- "  ${index}) ${projects[index]:t}"
+  done
+
+  while true; do
+    print -nru2 -- "Open project [Enter: ${default_label}, q: quit] "
+    if ! IFS= read -r choice || [[ "${choice}" == q ]]; then
+      exit 0
+    fi
+    if [[ -z "${choice}" ]]; then
+      PROJECT_NAME="${last_name}"
+      PROJECT_FILE="${last_file}"
+      return 0
+    fi
+    if [[ "${choice}" == 0 ]]; then
+      return 0
+    fi
+    if [[ "${choice}" == <-> ]] && (( choice >= 1 && choice <= ${#projects} )); then
+      PROJECT_ARG="${projects[choice]}"
+      return 0
+    fi
+    print -u2 -- "Enter a listed number, press Enter to resume, or type q to quit."
+  done
+}
+
 # -----------------------------
 # CLI args
 # -----------------------------
@@ -71,6 +131,8 @@ NEW_INSTANCE=false
 JAR_MISSING=false
 JAR_RECOVERED_FROM_CACHE=false
 PROJECT_ARG=""
+PROJECT_FILE=""
+PROJECT_NAME=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -95,7 +157,6 @@ Options:
   --fupdate  Force-download the latest satisfactory-modeler.zip and extract it
   --newin    Open a named project in a separate instance (requires file.sfmd)
   --help     Show this help page
-  -h         Show this help page
 
 Projects:
   A filename opens its own autosave folder under modeler/.<filename stem>/.
@@ -103,6 +164,9 @@ Projects:
   resolved from the current directory. A missing file starts a blank project.
   Reopening resumes the autosave. Use Export to write the named .sfmd file.
   Named launches use the installed app and skip the updater.
+  In Terminal, launch without a filename to pick a top-level .sfmd file.
+  Press Enter to resume the last session, or select 0 for the default autosave.
+  --debug works with the picker. --fupdate runs the default launch directly.
 
 Updater:
   Normal launches check the itch.io page first.
@@ -139,7 +203,10 @@ if [[ "${NEW_INSTANCE}" == true && -z "${PROJECT_ARG}" ]]; then
   exit 1
 fi
 
-PROJECT_FILE=""
+if [[ -z "${PROJECT_ARG}" && "${FORCE_UPDATE}" == false && -t 0 && -t 2 ]]; then
+  select_project
+fi
+
 if [[ -n "${PROJECT_ARG}" ]]; then
   if [[ "${FORCE_UPDATE}" == true ]]; then
     print -u2 -- "Error: Run --fupdate separately from a named project launch."

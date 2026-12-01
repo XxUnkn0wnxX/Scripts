@@ -56,15 +56,19 @@ brew install sevenzip
 
 1. Install a Java JDK.
 2. Run the wrapper with `zsh`.
-3. Let the launcher populate `shell/modeler/` automatically on first run.
+3. Press **Enter** in the picker on first run. The launcher creates `modeler/` beside the script and downloads the app automatically.
 
 ## Basic Usage
 
-Normal launch:
+Open the project picker in Terminal.
 
 ```bash
 zsh shell/satisfactory-modeler.zsh
 ```
+
+The picker lists `.sfmd` files directly inside `modeler/`. Enter a number to open a file, press **Enter** on an empty line to resume the most recently launched session, or choose **0** for the default `modeler/save.sfmd` session. With no launch history, **Enter** opens the default session. Type **q** to quit. The picker is built into the launcher and uses zsh.
+
+`--debug` keeps logging attached when you use the picker. An explicit `.sfmd` path opens directly. `--help` shows usage and `--fupdate` starts the forced update directly. With redirected input, a launch without a filename opens the default session.
 
 Run attached with logs:
 
@@ -118,7 +122,7 @@ Use Modeler's **Export** command to create or update the named `.sfmd`. To put a
       <td>Opens a named project in its own window. Requires a <code>.sfmd</code> filename and can be combined with <code>--debug</code>.</td>
     </tr>
     <tr>
-      <td><nobr><code>--help</code>, <code>-h</code></nobr></td>
+      <td><nobr><code>--help</code></nobr></td>
       <td>Flag</td>
       <td>Prints the built-in help page and exits.</td>
     </tr>
@@ -223,4 +227,4 @@ Run the launcher tests from the repository root.
 .venv/bin/python -m pytest -q tests/satisfactory_modeler
 ```
 
-The suite uses zsh, system Perl, and macOS archive tools with throwaway project files and stubs for Java and network requests. It covers the original detached and debug modes, Java options, cached-JAR recovery, and forced updates. It also checks quoted and drag-and-drop paths, per-project autosaves and PID files, and duplicate-launch protection.
+The suite uses zsh, system Perl, and macOS archive tools with throwaway project files and stubs for Java and network requests. It covers the Terminal picker, path handling, per-project autosaves and PID files, duplicate-launch protection, detached and debug launch modes, and updater recovery.
