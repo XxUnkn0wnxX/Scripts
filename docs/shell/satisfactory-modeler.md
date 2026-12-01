@@ -48,7 +48,7 @@ brew install sevenzip
 - launches detached by default so you can close Terminal after starting it
 - supports `--debug` mode so logs stay attached to the current terminal
 - checks the upstream itch.io page for `satisfactory-modeler.zip` updates
-- avoids re-downloading when the stored page timestamp, ETag, or ZIP hash has not changed
+- skips a full download when the remote ETag matches and skips extraction when the downloaded ZIP hash matches
 - can restore a missing `modeler.jar` from the cached ZIP before forcing a fresh download
 - writes a PID file so the current process ID is easy to find later
 
@@ -72,7 +72,7 @@ Run attached with logs:
 zsh shell/satisfactory-modeler.zsh --debug
 ```
 
-Force a fresh update check first:
+Force a fresh download and extraction before launching.
 
 ```bash
 zsh shell/satisfactory-modeler.zsh --fupdate
@@ -81,8 +81,8 @@ zsh shell/satisfactory-modeler.zsh --fupdate
 ## Open Projects In Separate Windows
 
 ```zsh
-./satisfactory-modeler.zsh "Factory A.sfmd"
-./satisfactory-modeler.zsh --newin "Factory B.sfmd"
+zsh shell/satisfactory-modeler.zsh "Factory A.sfmd"
+zsh shell/satisfactory-modeler.zsh --newin "Factory B.sfmd"
 ```
 
 Passing a filename is enough to open a project. `--newin` is optional. A bare filename refers to a file in `modeler/`. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
@@ -207,3 +207,20 @@ MODEL_CPU_LIMIT=4 zsh shell/satisfactory-modeler.zsh --debug
 - Use `--debug` if you want to see Java output or confirm why a launch failed.
 - If `modeler.jar` is missing, the script first tries to restore it from `modeler/updater/satisfactory-modeler.zip`.
 - If the local cache cannot restore the JAR, the script forces a fresh updater download before launch.
+
+## Run The Tests
+
+From the repository root, create a virtual environment if you need one and install pytest in it.
+
+```zsh
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest
+```
+
+Run the launcher tests from the repository root.
+
+```zsh
+.venv/bin/python -m pytest -q tests/satisfactory_modeler
+```
+
+The suite uses zsh, system Perl, and macOS archive tools with throwaway project files and stubs for Java and network requests. It covers the original detached and debug modes, Java options, cached-JAR recovery, and forced updates. It also checks quoted and drag-and-drop paths, per-project autosaves and PID files, and duplicate-launch protection.
