@@ -78,6 +78,19 @@ Force a fresh update check first:
 zsh shell/satisfactory-modeler.zsh --fupdate
 ```
 
+## Open Projects In Separate Windows
+
+```zsh
+./satisfactory-modeler.zsh "Factory A.sfmd"
+./satisfactory-modeler.zsh --newin "Factory B.sfmd"
+```
+
+Passing a filename is enough to open a project. `--newin` is optional. A bare filename refers to a file in `modeler/`. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
+
+On its first launch, a project opens the existing `.sfmd` or starts blank if the named file is missing. For `Factory A.sfmd`, the launcher stores working files and `Factory A.pid` in `modeler/.Factory A/`. Its window and process names are `Satisfactory Modeler - Factory A`. Opening the same project again resumes its autosave after the previous window exits. Named launches use the existing installation and skip update checks.
+
+Use Modeler's **Export** command to create or update the named `.sfmd`. To put a different filename in its own autosave folder, open it through the launcher. Importing in an existing window keeps that window's autosave folder.
+
 ## Arguments
 
 <table>
@@ -98,6 +111,11 @@ zsh shell/satisfactory-modeler.zsh --fupdate
       <td><nobr><code>--fupdate</code></nobr></td>
       <td>Flag</td>
       <td>Forces a fresh upstream update download and extraction before launch.</td>
+    </tr>
+    <tr>
+      <td><nobr><code>--newin</code></nobr></td>
+      <td>Flag</td>
+      <td>Opens a named project in its own window. Requires a <code>.sfmd</code> filename and can be combined with <code>--debug</code>.</td>
     </tr>
     <tr>
       <td><nobr><code>--help</code>, <code>-h</code></nobr></td>

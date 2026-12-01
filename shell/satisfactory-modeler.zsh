@@ -4,6 +4,7 @@
 # Default: launches DETACHED so Terminal can be closed immediately.
 # --debug: runs in foreground with full logging to this terminal.
 # --fupdate: force-download the latest satisfactory-modeler.zip and extract it first.
+# Pass a .sfmd filename to open a project with its own autosave.
 
 set -euo pipefail
 
@@ -35,7 +36,6 @@ set -euo pipefail
 # -----------------------------
 SCRIPT_PATH=${0:a}
 SCRIPT_DIR=${SCRIPT_PATH:h}
-cd "${SCRIPT_DIR}"
 
 APP_DIR="${SCRIPT_DIR}/modeler"
 UPDATER_DIR="${APP_DIR}/updater"
@@ -62,17 +62,15 @@ normalize_etag() {
   print -r -- "${raw_etag}"
 }
 
-UPDATE_PAGE_URL="$(normalize_update_url "${MODEL_UPDATE_PAGE_URL}")"
-
-mkdir -p "${APP_DIR}" "${UPDATER_DIR}"
-
 # -----------------------------
 # CLI args
 # -----------------------------
 DEBUG=false
 FORCE_UPDATE=false
+NEW_INSTANCE=false
 JAR_MISSING=false
 JAR_RECOVERED_FROM_CACHE=false
+PROJECT_ARG=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -82,18 +80,29 @@ while [[ $# -gt 0 ]]; do
     --fupdate)
       FORCE_UPDATE=true
       ;;
+    --newin)
+      NEW_INSTANCE=true
+      ;;
     --help|-h)
       cat <<'EOF'
 Satisfactory Modeler launcher
 
 Usage:
-  ./satisfactory-modeler.zsh [options]
+  ./satisfactory-modeler.zsh [options] [file.sfmd]
 
 Options:
   --debug    Run attached and keep logs in this terminal
   --fupdate  Force-download the latest satisfactory-modeler.zip and extract it
+  --newin    Open a named project in a separate instance (requires file.sfmd)
   --help     Show this help page
   -h         Show this help page
+
+Projects:
+  A filename opens its own autosave folder under modeler/.<filename stem>/.
+  A bare filename refers to a file inside modeler/. Paths with a slash are
+  resolved from the current directory. A missing file starts a blank project.
+  Reopening resumes the autosave. Use Export to write the named .sfmd file.
+  Named launches use the installed app and skip the updater.
 
 Updater:
   Normal launches check the itch.io page first.
@@ -110,6 +119,13 @@ Environment overrides:
 EOF
       exit 0
       ;;
+    *.[sS][fF][mM][dD])
+      if [[ -n "${PROJECT_ARG}" ]]; then
+        print -u2 -- "Error: Specify one .sfmd file per launch."
+        exit 1
+      fi
+      PROJECT_ARG="$1"
+      ;;
     *)
       print -u2 -- "Error: Unknown argument: $1"
       exit 1
@@ -117,6 +133,37 @@ EOF
   esac
   shift
 done
+
+if [[ "${NEW_INSTANCE}" == true && -z "${PROJECT_ARG}" ]]; then
+  print -u2 -- "Error: --newin requires a .sfmd filename."
+  exit 1
+fi
+
+PROJECT_FILE=""
+if [[ -n "${PROJECT_ARG}" ]]; then
+  if [[ "${FORCE_UPDATE}" == true ]]; then
+    print -u2 -- "Error: Run --fupdate separately from a named project launch."
+    exit 1
+  fi
+  if [[ "${PROJECT_ARG}" != */* ]]; then
+    PROJECT_ARG="${APP_DIR}/${PROJECT_ARG}"
+  fi
+  PROJECT_NAME="${PROJECT_ARG:t:r}"
+  if [[ -z "${PROJECT_NAME}" || "${PROJECT_NAME}" == . || "${PROJECT_NAME}" == .. ]]; then
+    print -u2 -- "Error: Choose a valid .sfmd filename."
+    exit 1
+  fi
+  if [[ -f "${PROJECT_ARG}" ]]; then
+    PROJECT_FILE="${PROJECT_ARG:A}"
+  elif [[ -e "${PROJECT_ARG}" || -L "${PROJECT_ARG}" || ! -d "${PROJECT_ARG:h}" ]]; then
+    print -u2 -- "Error: Choose a .sfmd file in an existing directory: ${PROJECT_ARG}"
+    exit 1
+  else
+    PROJECT_FILE="${PROJECT_ARG:h:A}/${PROJECT_ARG:t}"
+  fi
+fi
+
+cd "${SCRIPT_DIR}"
 
 STATE_PAGE_UPDATED=""
 STATE_UPLOAD_ID=""
@@ -519,8 +566,12 @@ run_self_update() {
   return 0
 }
 
-restore_missing_jar_from_cache
-run_self_update "${FORCE_UPDATE}"
+if [[ -z "${PROJECT_FILE}" ]]; then
+  UPDATE_PAGE_URL="$(normalize_update_url "${MODEL_UPDATE_PAGE_URL}")"
+  mkdir -p "${APP_DIR}" "${UPDATER_DIR}"
+  restore_missing_jar_from_cache
+  run_self_update "${FORCE_UPDATE}"
+fi
 
 # -----------------------------
 # Locate jar
@@ -531,9 +582,16 @@ if [[ ! -f "${JAR}" ]]; then
   exit 1
 fi
 
-# We'll use this for PID tracking in both modes
 JAR_PATH="${JAR:A}"
 PID_FILE="${JAR_PATH:h}/modeler.pid"
+JAR_ARG="${JAR:t}"
+APP_TITLE="Satisfactory Modeler"
+if [[ -n "${PROJECT_FILE}" ]]; then
+  PROJECT_DIR="${APP_DIR}/.${PROJECT_NAME}"
+  PID_FILE="${PROJECT_DIR}/${PROJECT_NAME}.pid"
+  JAR_ARG="${JAR}"
+  APP_TITLE="${APP_TITLE} - ${PROJECT_NAME}"
+fi
 cd "${APP_DIR}"
 
 # -----------------------------
@@ -566,6 +624,9 @@ JAVA_EXE="${JAVA_HOME}/bin/java"
 if [[ ! -x "$JAVA_EXE" ]]; then
   print -u2 -- "Error: ${JAVA_EXE} is not executable"
   exit 1
+fi
+if [[ -n "${PROJECT_FILE}" ]]; then
+  JAVA_EXE="${JAVA_EXE:a}"
 fi
 
 # -----------------------------
@@ -604,10 +665,121 @@ JAVA_CMD=(
   "-Xms${MODEL_HEAP_MIN}"
   "-Xmx${MODEL_HEAP_MAX}"
   "${CPU_ARGS[@]}"
-  -Dapple.awt.application.name="Satisfactory Modeler"
-  -Xdock:name="Satisfactory Modeler"
-  -jar "${JAR:t}"
+  -Dapple.awt.application.name="${APP_TITLE}"
+  -Xdock:name="${APP_TITLE}"
+  -jar "${JAR_ARG}"
 )
+
+write_project_titles() {
+  # Modeler uses the translation's APP_NAME for the Swing window title.
+  if [[ -L languages && "$(readlink languages)" == ../languages ]]; then
+    unlink languages
+  fi
+  if [[ -L languages || -L languages/translations ]]; then
+    print -u2 -- "Error: The project's title needs a local languages directory: ${PROJECT_DIR}"
+    exit 1
+  fi
+
+  mkdir -p languages/translations
+  if [[ ! -f languages/languages.json ]]; then
+    ln -s ../../languages/languages.json languages/languages.json
+  fi
+  /usr/bin/perl -MEncode=decode,FB_CROAK -MFile::Basename=basename \
+    -MFile::Temp=tempfile -MJSON::PP=decode_json,encode_json -e '
+      my ($name, $dir, @translations) = @ARGV;
+      my $title = decode("UTF-8", $name, FB_CROAK);
+      for my $source (@translations) {
+        open my $input, "<:raw", $source or die "Cannot read $source: $!\n";
+        my $json = do { local $/; <$input> };
+        close $input or die "Cannot close $source: $!\n";
+        my $translation = decode_json($json);
+        $translation->{APP_NAME} = $title;
+
+        my $destination = "$dir/" . basename($source);
+        my ($output, $temporary) = tempfile(".title-XXXXXXXX", DIR => $dir, UNLINK => 1);
+        print {$output} encode_json($translation) or die "Cannot write $temporary: $!\n";
+        close $output or die "Cannot close $temporary: $!\n";
+        rename $temporary, $destination or die "Cannot update $destination: $!\n";
+      }
+    ' -- "${APP_TITLE}" languages/translations "${APP_DIR}"/languages/translations/*.json(N)
+}
+
+launch_project() {
+  local source_marker="${PROJECT_DIR}/.project-source"
+  local lock_file="${PROJECT_DIR}/.launch.lock"
+  local asset entry
+
+  if [[ -L "${PROJECT_DIR}" || ( -e "${PROJECT_DIR}" && ! -d "${PROJECT_DIR}" ) ]]; then
+    print -u2 -- "Error: The autosave path is already in use: ${PROJECT_DIR}"
+    exit 1
+  fi
+  if [[ ! -f "${source_marker}" ]]; then
+    for entry in "${PROJECT_DIR}"/*(DN); do
+      if [[ "${entry}" != "${lock_file}" ]]; then
+        print -u2 -- "Error: The autosave folder already contains files: ${PROJECT_DIR}"
+        exit 1
+      fi
+    done
+  fi
+
+  mkdir -p "${PROJECT_DIR}"
+  if [[ -L "${lock_file}" || -L "${source_marker}" ]]; then
+    print -u2 -- "Error: The autosave folder contains a linked project marker or lock: ${PROJECT_DIR}"
+    exit 1
+  fi
+  : >> "${lock_file}"
+  zmodload zsh/system
+  # Keep the same process and its lock when replacing zsh with Java.
+  if ! zsystem flock -e -t 0 "${lock_file}" 2>/dev/null; then
+    print -u2 -- "Error: This project's autosave folder is locked: ${PROJECT_DIR}"
+    exit 1
+  fi
+
+  if [[ -f "${source_marker}" ]]; then
+    if [[ "$(<"${source_marker}")" != "${PROJECT_FILE}" ]]; then
+      print -u2 -- "Error: That autosave folder belongs to a different .sfmd file: ${PROJECT_DIR}"
+      exit 1
+    fi
+  else
+    print -r -- "${PROJECT_FILE}" > "${source_marker}"
+  fi
+
+  cd "${PROJECT_DIR}"
+  for entry in save.sfmd temp_save.sfmd sync_save.sfmd settings.json temp_settings.json backup_saves \
+    .initialized .initial-save.tmp .initial-settings.tmp "${PID_FILE}"; do
+    if [[ -L "${entry}" ]]; then
+      print -u2 -- "Error: Project state must be local to ${PROJECT_DIR}: ${entry}"
+      exit 1
+    fi
+  done
+  for asset in game_data images; do
+    if [[ ! -d "${asset}" ]]; then
+      ln -s "../${asset}" "${asset}"
+    fi
+  done
+  write_project_titles
+
+  if [[ ! -f .initialized ]]; then
+    if [[ -f "${PROJECT_FILE}" ]]; then
+      cp "${PROJECT_FILE}" .initial-save.tmp
+      mv .initial-save.tmp save.sfmd
+    fi
+    if [[ -f "${APP_DIR}/settings.json" ]]; then
+      cp "${APP_DIR}/settings.json" .initial-settings.tmp
+      mv .initial-settings.tmp settings.json
+    fi
+    : > .initialized
+  fi
+
+  print -r -- "${sysparams[pid]}" > "${PID_FILE}"
+  if [[ "${DEBUG}" == true ]]; then
+    exec -a "${APP_TITLE}" "${JAVA_CMD[@]}"
+  fi
+
+  trap '' HUP
+  print -r -- "${sysparams[pid]}"
+  exec -a "${APP_TITLE}" "${JAVA_CMD[@]}" </dev/null >/dev/null 2>&1
+}
 
 # -----------------------------
 # Debug logging (pre-launch)
@@ -626,6 +798,10 @@ echo "  Force update: $([[ "${FORCE_UPDATE}" == true ]] && echo "yes" || echo "n
 echo "  JAR missing : $([[ "${JAR_MISSING}" == true ]] && echo "yes" || echo "no")"
 echo "  Cache restore: $([[ "${JAR_RECOVERED_FROM_CACHE}" == true ]] && echo "yes" || echo "no")"
 echo "  State file  : ${STATE_FILE}"
+if [[ -n "${PROJECT_FILE}" ]]; then
+  echo "  Project     : ${PROJECT_FILE}"
+  echo "  Autosave dir: ${PROJECT_DIR}"
+fi
 
 if [[ "${#CPU_ARGS[@]}" -gt 0 ]]; then
   echo "  CPU args    :"
@@ -643,6 +819,19 @@ fi
 # -----------------------------
 # Launch
 # -----------------------------
+if [[ -n "${PROJECT_FILE}" ]]; then
+  if [[ "${DEBUG}" == true ]]; then
+    launch_project
+  fi
+
+  pid="$(launch_project &!)"
+  if [[ "${pid}" != <-> ]]; then
+    exit 1
+  fi
+  echo "Launched Satisfactory Modeler (PID ${pid}) in detached mode."
+  exit 0
+fi
+
 if [[ "$DEBUG" == true ]]; then
   echo
   echo "Starting Satisfactory Modeler in DEBUG mode (attached)..."
