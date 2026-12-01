@@ -63,28 +63,17 @@ normalize_etag() {
   print -r -- "${raw_etag}"
 }
 
-move_picker_choice() {
-  local index=${picker_labels[(Ie)$BUFFER]}
-  local step=1
-  if [[ "${WIDGET}" == modeler-previous-project ]]; then
-    step=-1
-    if (( index == 0 )); then
-      index=1
-    fi
+select_project() {
+  if ! whence -p fzf >/dev/null 2>&1; then
+    print -u2 -- "Error: fzf is required for the project picker. See the launcher guide for setup."
+    exit 1
   fi
 
-  index=$(( (index - 1 + step + ${#picker_labels}) % ${#picker_labels} + 1 ))
-  BUFFER="${picker_labels[index]}"
-  CURSOR=${#BUFFER}
-}
-
-select_project() {
   local last_pid="${APP_DIR}/modeler.pid"
   local last_name="" last_file="" default_label="default autosave"
   local marker workspace name pid_file source_file
-  local -a projects=()
-  local file choice index input_prompt
-  local use_editor=false
+  local -a projects=() entries=()
+  local file choice selection picker_status
 
   # Existing PID files record the order in which sessions were launched.
   for marker in "${APP_DIR}"/.*/.project-source(N.); do
@@ -104,72 +93,39 @@ select_project() {
     fi
   done
 
+  entries=($'r\t'"Resume last session (${default_label})" $'0\t'"Default autosave (save.sfmd)")
   for file in "${APP_DIR}"/*.[sS][fF][mM][dD](DN-.); do
     case "${file:t:l}" in
       save.sfmd|temp_save.sfmd|sync_save.sfmd) continue ;;
     esac
     projects+=("${file}")
+    entries+=("${#projects}"$'\t'"${file:t}")
   done
 
-  local -a picker_labels=("Resume last session (${default_label})" "Default autosave (save.sfmd)")
-  for file in "${projects[@]}"; do
-    picker_labels+=("${file:t}")
-  done
-
-  if [[ "${TERM:-dumb}" != dumb ]] && zmodload zsh/zle 2>/dev/null; then
-    zle -N modeler-next-project move_picker_choice
-    zle -N modeler-previous-project move_picker_choice
-    bindkey -N modeler-picker emacs
-    bindkey -M modeler-picker '^I' modeler-next-project
-    bindkey -M modeler-picker '^[[B' modeler-next-project
-    bindkey -M modeler-picker '^[OB' modeler-next-project
-    bindkey -M modeler-picker '^[[A' modeler-previous-project
-    bindkey -M modeler-picker '^[OA' modeler-previous-project
-    use_editor=true
+  # Keep the resume row first and return the original entry with its hidden key.
+  if selection="$(print -rNC1 -- "${entries[@]}" | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' command fzf \
+    --sync --height=40% --layout=reverse --cycle --no-sort --read0 --delimiter=$'\t' --with-nth=2.. \
+    --prompt='Project> ' --header='Tab or Up/Down to select. Enter to open. Esc to cancel.' \
+    --bind='tab:down,btab:up')"; then
+    selection="${selection:-${entries[1]}}"
+    choice="${selection%%$'\t'*}"
+  else
+    picker_status=$?
+    case "${picker_status}" in
+      1|130) exit 0 ;;
+      *) exit "${picker_status}" ;;
+    esac
   fi
 
-  print -u2 -- "Satisfactory Modeler projects"
-  print -ru2 -- "  r) ${picker_labels[1]}"
-  print -ru2 -- "  0) ${picker_labels[2]}"
-  for (( index = 1; index <= ${#projects}; index++ )); do
-    print -ru2 -- "  ${index}) ${projects[index]:t}"
-  done
-  if [[ "${use_editor}" == true ]]; then
-    print -u2 -- "Use Tab or Up/Down to move through choices."
+  if [[ "${choice}" == r ]]; then
+    PROJECT_NAME="${last_name}"
+    PROJECT_FILE="${last_file}"
+  elif [[ "${choice}" == <-> ]] && (( choice >= 1 && choice <= ${#projects} )); then
+    PROJECT_ARG="${projects[choice]}"
+  elif [[ "${choice}" != 0 ]]; then
+    print -u2 -- "Error: The project picker returned an invalid selection."
+    exit 1
   fi
-
-  input_prompt="Open project [Enter: ${default_label}, q: quit] "
-  while true; do
-    choice=""
-    if [[ "${use_editor}" == true ]]; then
-      vared -e -M modeler-picker -t /dev/fd/0 -p "${input_prompt//\%/%%}" choice || exit 0
-    else
-      print -nru2 -- "${input_prompt}"
-      IFS= read -r choice || exit 0
-    fi
-    if [[ "${choice}" == q ]]; then
-      exit 0
-    fi
-    if [[ -z "${choice}" || "${choice}" == r || "${choice}" == "${picker_labels[1]}" ]]; then
-      PROJECT_NAME="${last_name}"
-      PROJECT_FILE="${last_file}"
-      return 0
-    fi
-    if [[ "${choice}" == 0 || "${choice}" == "${picker_labels[2]}" ]]; then
-      return 0
-    fi
-    if [[ "${choice}" != <-> ]]; then
-      index=${picker_labels[(Ie)$choice]}
-      if (( index > 2 )); then
-        choice=$(( index - 2 ))
-      fi
-    fi
-    if [[ "${choice}" == <-> ]] && (( choice >= 1 && choice <= ${#projects} )); then
-      PROJECT_ARG="${projects[choice]}"
-      return 0
-    fi
-    print -u2 -- "Choose a listed project, press Enter to resume, or type q to quit."
-  done
 }
 
 # -----------------------------
@@ -177,7 +133,6 @@ select_project() {
 # -----------------------------
 DEBUG=false
 FORCE_UPDATE=false
-NEW_INSTANCE=false
 JAR_MISSING=false
 JAR_RECOVERED_FROM_CACHE=false
 PROJECT_ARG=""
@@ -192,9 +147,6 @@ while [[ $# -gt 0 ]]; do
     --fupdate)
       FORCE_UPDATE=true
       ;;
-    --newin)
-      NEW_INSTANCE=true
-      ;;
     --help|-h)
       cat <<'EOF'
 Satisfactory Modeler launcher
@@ -205,7 +157,6 @@ Usage:
 Options:
   --debug    Run attached and keep logs in this terminal
   --fupdate  Force-download the latest satisfactory-modeler.zip and extract it
-  --newin    Open a named project in a separate instance (requires a project name)
   --help     Show this help page
 
 Example: ./satisfactory-modeler.zsh somefile
@@ -227,11 +178,6 @@ EOF
   esac
   shift
 done
-
-if [[ "${NEW_INSTANCE}" == true && -z "${PROJECT_ARG}" ]]; then
-  print -u2 -- "Error: --newin requires a project name."
-  exit 1
-fi
 
 if [[ -z "${PROJECT_ARG}" && "${FORCE_UPDATE}" == false && -t 0 && -t 2 ]]; then
   select_project
@@ -808,6 +754,7 @@ launch_project() {
   local source_marker="${PROJECT_DIR}/.project-source"
   local lock_file="${PROJECT_DIR}/.launch.lock"
   local asset entry
+  local lock_status=0
 
   if [[ -L "${PROJECT_DIR}" || ( -e "${PROJECT_DIR}" && ! -d "${PROJECT_DIR}" ) ]]; then
     print -u2 -- "Error: The autosave path is already in use: ${PROJECT_DIR}"
@@ -830,8 +777,12 @@ launch_project() {
   : >> "${lock_file}"
   zmodload zsh/system
   # Keep the same process and its lock when replacing zsh with Java.
-  if ! zsystem flock -e -t 0 "${lock_file}" 2>/dev/null; then
-    print -u2 -- "Error: This project's autosave folder is locked: ${PROJECT_DIR}"
+  zsystem flock -e -t 0.05 -i 0.01 "${lock_file}" 2>/dev/null || lock_status=$?
+  if (( lock_status == 2 )); then
+    print -u2 -- "Project already open: ${PROJECT_NAME}. Launch canceled."
+    exit 1
+  elif (( lock_status != 0 )); then
+    print -u2 -- "Error: Could not lock the project's autosave folder: ${PROJECT_DIR}"
     exit 1
   fi
 

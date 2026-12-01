@@ -27,6 +27,14 @@ Example Homebrew install:
 brew install --cask temurin
 ```
 
+### Interactive project picker
+
+Install `fzf` to use the project picker in Terminal. [Homebrew formula](https://formulae.brew.sh/formula/fzf)
+
+```bash
+brew install fzf
+```
+
 ### Optional
 
 - `7zz` or `7z` is optional.
@@ -55,8 +63,8 @@ brew install sevenzip
 ## Setup
 
 1. Install a Java JDK.
-2. Run the wrapper with `zsh`.
-3. Press **Enter** in the picker on first run. The launcher creates `modeler/` beside the script and downloads the app automatically.
+2. Install `fzf` for the project picker.
+3. Run the wrapper with `zsh` and press **Enter** in the picker on first run. The launcher creates `modeler/` beside the script and downloads the app automatically.
 
 ## Basic Usage
 
@@ -66,7 +74,9 @@ Open the project picker in Terminal.
 zsh shell/satisfactory-modeler.zsh
 ```
 
-The picker lists existing `.sfmd` files directly inside `modeler/`. Use **Tab** or **Up/Down** to move through the choices, then press **Enter**. You can also type a number. Choose **Resume last session** or press **Enter** on an empty line to resume the most recently launched session. Choose **0** for the default `modeler/save.sfmd` session. With no launch history, resuming opens the default session. Type **q** to quit. The picker is built into the launcher and uses zsh.
+The `fzf` picker lists existing `.sfmd` files directly inside `modeler/`. Use **Up/Down**, **Tab**, or **Shift+Tab** to move the highlight. Type to filter the list, press **Enter** to open the highlighted choice, or press **Esc** to cancel.
+
+**Resume last session** is highlighted when the picker opens. Press **Enter** right away to resume the most recently launched session. With no launch history, it opens the default session. To open `modeler/save.sfmd` directly, choose **Default autosave**.
 
 `--debug` keeps logging attached when you use the picker. Passing a project name or path opens it directly. `--help` shows usage and `--fupdate` starts the forced update directly. With redirected input, a launch without a filename opens the default session.
 
@@ -86,10 +96,12 @@ zsh shell/satisfactory-modeler.zsh --fupdate
 
 ```zsh
 zsh shell/satisfactory-modeler.zsh "Factory A"
-zsh shell/satisfactory-modeler.zsh --newin "Factory B.sfmd"
+zsh shell/satisfactory-modeler.zsh "Factory B.sfmd"
 ```
 
-Passing a filename is enough to open a project. `--newin` is optional. The launcher adds `.sfmd` when you omit it. A bare filename refers to a file in `modeler/`. A relative path containing a slash starts from your current directory. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
+Each named project opens in its own instance. Choose another file in the picker or pass its filename directly to open a second window. If you select a named project that is already open, the launcher cancels that launch.
+
+The launcher adds `.sfmd` when you omit it. A bare filename refers to a file in `modeler/`. A relative path containing a slash starts from your current directory. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
 
 To start a blank project, pass a new name on the command line. On its first launch, a project opens the existing `.sfmd` or starts blank if the named file is missing. For `Factory A.sfmd`, the launcher stores working files and `Factory A.pid` in `modeler/.Factory A/`. Its window and process names are `Satisfactory Modeler - Factory A`. Opening the same project again resumes its autosave after the previous window exits. Named launches use the existing installation and skip update checks.
 
@@ -115,11 +127,6 @@ Use Modeler's **Export** command to create or update the named `.sfmd`. To put a
       <td><nobr><code>--fupdate</code></nobr></td>
       <td>Flag</td>
       <td>Forces a fresh upstream update download and extraction before launch.</td>
-    </tr>
-    <tr>
-      <td><nobr><code>--newin</code></nobr></td>
-      <td>Flag</td>
-      <td>Opens a named project in its own window. Requires a project name and can be combined with <code>--debug</code>.</td>
     </tr>
     <tr>
       <td><nobr><code>--help</code></nobr></td>
@@ -227,4 +234,4 @@ Run the launcher tests from the repository root.
 .venv/bin/python -m pytest -q tests/satisfactory_modeler
 ```
 
-The suite uses zsh, system Perl, and macOS archive tools with throwaway project files and stubs for Java and network requests. It covers the Terminal picker, path handling, per-project autosaves and PID files, duplicate-launch protection, detached and debug launch modes, and updater recovery.
+The suite uses zsh, fzf, system Perl, and macOS archive tools with throwaway project files and stubs for Java and network requests. It covers the Terminal picker, path handling, per-project autosaves and PID files, duplicate-launch protection, detached and debug launch modes, and updater recovery.
