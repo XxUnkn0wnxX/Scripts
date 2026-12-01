@@ -89,7 +89,7 @@ zsh shell/satisfactory-modeler.zsh "Factory A.sfmd"
 zsh shell/satisfactory-modeler.zsh --newin "Factory B.sfmd"
 ```
 
-Passing a filename is enough to open a project. `--newin` is optional. A bare filename refers to a file in `modeler/`. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
+Passing a filename is enough to open a project. `--newin` is optional. A bare filename refers to a file in `modeler/`. A relative path containing a slash starts from your current directory. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
 
 On its first launch, a project opens the existing `.sfmd` or starts blank if the named file is missing. For `Factory A.sfmd`, the launcher stores working files and `Factory A.pid` in `modeler/.Factory A/`. Its window and process names are `Satisfactory Modeler - Factory A`. Opening the same project again resumes its autosave after the previous window exits. Named launches use the existing installation and skip update checks.
 

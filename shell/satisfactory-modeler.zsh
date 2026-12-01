@@ -157,29 +157,6 @@ Options:
   --fupdate  Force-download the latest satisfactory-modeler.zip and extract it
   --newin    Open a named project in a separate instance (requires file.sfmd)
   --help     Show this help page
-
-Projects:
-  A filename opens its own autosave folder under modeler/.<filename stem>/.
-  A bare filename refers to a file inside modeler/. Paths with a slash are
-  resolved from the current directory. A missing file starts a blank project.
-  Reopening resumes the autosave. Use Export to write the named .sfmd file.
-  Named launches use the installed app and skip the updater.
-  In Terminal, launch without a filename to pick a top-level .sfmd file.
-  Press Enter to resume the last session, or select 0 for the default autosave.
-  --debug works with the picker. --fupdate runs the default launch directly.
-
-Updater:
-  Normal launches check the itch.io page first.
-  If the page update timestamp changed, the launcher probes the remote ETag.
-  It only downloads the ZIP when needed, and only extracts it if the ZIP
-  sha256 differs from the stored local state.
-
-Environment overrides:
-  MODEL_CPU_LIMIT  0 = auto-detect physical cores, >0 = force that CPU count
-  MODEL_HEAP_MIN   JVM minimum heap size (default: 4g)
-  MODEL_HEAP_MAX   JVM maximum heap size (default: 8g)
-  MODEL_JAVA_VERSION   Java version for /usr/libexec/java_home (default: latest)
-  MODEL_UPDATE_TIMEOUT  Updater request timeout in seconds (default: 8)
 EOF
       exit 0
       ;;
