@@ -229,6 +229,8 @@ def test_default_debug_java_flags_and_exit_status(installation: Installation) ->
     help_result = installation.run("--help")
     assert_success(help_result)
     assert [line for line in help_result.stdout.splitlines() if line.endswith(":")] == ["Usage:", "Options:"]
+    assert "Example: ./satisfactory-modeler.zsh somefile.sfmd" in help_result.stdout
+    assert "Run without arguments to open the project picker in Terminal." in help_result.stdout
     assert "--debug" in help_result.stdout and "--fupdate" in help_result.stdout
     assert help_result.stdout.count("--help") == 1
     assert all(not line.lstrip().startswith("-h ") for line in help_result.stdout.splitlines())

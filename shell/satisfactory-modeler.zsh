@@ -157,6 +157,9 @@ Options:
   --fupdate  Force-download the latest satisfactory-modeler.zip and extract it
   --newin    Open a named project in a separate instance (requires file.sfmd)
   --help     Show this help page
+
+Example: ./satisfactory-modeler.zsh somefile.sfmd
+Run without arguments to open the project picker in Terminal.
 EOF
       exit 0
       ;;
