@@ -43,8 +43,9 @@ class Installation:
             timeout=10,
         )
 
-    def terminal(self, command: str, reply: str = "") -> subprocess.CompletedProcess[str]:
+    def terminal(self, command: str, reply: str | tuple[str, ...] = "") -> subprocess.CompletedProcess[str]:
         master, slave = pty.openpty()
+        replies = (reply,) if isinstance(reply, str) and reply else reply
         try:
             with subprocess.Popen(
                 [ZSH, "-fc", command],
@@ -55,14 +56,16 @@ class Installation:
                 stderr=slave,
                 text=True,
             ) as process:
-                if reply:
-                    os.write(master, reply.encode())
                 transcript = bytearray()
+                sent = 0
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     ready, _, _ = select.select([master], [], [], 0.05)
                     if ready:
                         transcript.extend(os.read(master, 4096))
+                        if sent < len(replies) and transcript.count(b"Open project [") > sent:
+                            os.write(master, replies[sent].encode())
+                            sent += 1
                     elif process.poll() is not None:
                         stdout, _ = process.communicate(timeout=1)
                         return subprocess.CompletedProcess(
@@ -114,6 +117,7 @@ def installation(tmp_path: Path) -> Installation:
     env = dict(os.environ)
     env["PATH"] = f"{curl.parent}:{Path(ZSH).parent}:/usr/bin:/bin"
     env["JAVA_HOME"] = str(java.parent.parent)
+    env["TERM"] = "xterm-256color"
     env["MODELER_TEST_UPDATE"] = str(tmp_path / "updater-called")
     return Installation(tmp_path, launcher, app, env)
 
@@ -122,7 +126,9 @@ def assert_success(result: subprocess.CompletedProcess[str]) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_terminal_alias_picker_filters_top_level_files(installation: Installation) -> None:
+@pytest.mark.parametrize("terminal_type", ("xterm-256color", "dumb"))
+def test_terminal_alias_picker_filters_top_level_files(installation: Installation, terminal_type: str) -> None:
+    installation.env["TERM"] = terminal_type
     app = installation.app
     (app / "Alpha Factory.sfmd").write_bytes(b"first project")
     (app / "Beta.SFMD").write_bytes(b"second project")
@@ -152,6 +158,27 @@ def test_terminal_alias_picker_filters_top_level_files(installation: Installatio
     assert not (installation.root / "updater-called").exists()
 
 
+@pytest.mark.parametrize(
+    ("keys", "project_name"),
+    [
+        ("\t\t\t\n", "Alpha [North]"),
+        ("\x1b[B\x1b[B\x1bOB\x1bOB\x1bOA\n", "Alpha [North]"),
+        ("\x1b[A\n", "Beta Factory"),
+    ],
+)
+def test_terminal_keys_select_existing_project(
+    installation: Installation, keys: str, project_name: str,
+) -> None:
+    for name in ("Alpha [North]", "Beta Factory"):
+        (installation.app / f"{name}.sfmd").write_text(name)
+
+    command = f"{shlex.quote(str(installation.script))} --debug"
+    result = installation.terminal(command, keys)
+    assert_success(result)
+    assert "Use Tab or Up/Down" in result.stderr
+    assert (installation.app / f".{project_name}/save.sfmd").read_text() == project_name
+
+
 def test_terminal_enter_resumes_most_recent_session_with_missing_export(installation: Installation) -> None:
     external_dir = installation.root / "External saves"
     external_dir.mkdir()
@@ -172,15 +199,17 @@ def test_terminal_enter_resumes_most_recent_session_with_missing_export(installa
     result = installation.terminal(command, "\n")
     assert_success(result)
     assert "Enter: Vanishing Factory.sfmd" in result.stderr
+    assert "r) Resume last session (Vanishing Factory.sfmd)" in result.stderr
     assert "Vanishing Factory" in result.stdout
     assert "DEBUG (attached, logging)" in result.stdout
     assert working_save.read_bytes() == b"latest working autosave"
     assert not (installation.root / "updater-called").exists()
 
     (installation.app / "modeler.pid").unlink()
-    result = installation.terminal(command, "\n")
+    result = installation.terminal(command, "\t\n")
     assert_success(result)
     assert "Enter: Vanishing Factory.sfmd" in result.stderr
+    assert "Vanishing Factory" in result.stdout
 
     # Selecting 0 opens the original session. Its higher launch timestamp then
     # makes it the next blank selection even with named autosaves available.
@@ -195,10 +224,11 @@ def test_terminal_enter_resumes_most_recent_session_with_missing_export(installa
 
 def test_terminal_no_history_uses_default_and_keeps_flag_behavior(installation: Installation) -> None:
     launcher = shlex.quote(str(installation.script))
-    result = installation.terminal(f"{launcher} --debug", "99\nq\n")
+    result = installation.terminal(f"{launcher} --debug", ("99\n", "Fresh Factory.sfmd\n", "q\n"))
     assert_success(result)
-    assert "Enter a listed number" in result.stderr
+    assert result.stderr.count("Choose a listed project") == 2
     assert not (installation.app / ".test-java-pid").exists()
+    assert not (installation.app / ".Fresh Factory").exists()
 
     help_result = installation.terminal(f"{launcher} --help")
     assert_success(help_result)
@@ -225,11 +255,33 @@ def test_terminal_no_history_uses_default_and_keeps_flag_behavior(installation: 
     assert (installation.root / "updater-called").exists()
 
 
+def test_extensionless_argument_opens_existing_or_starts_blank(installation: Installation) -> None:
+    launcher = shlex.quote(str(installation.script))
+    source = installation.app / "My Cool Factory.sfmd"
+    source.write_bytes(b"existing project")
+
+    assert_success(installation.shell(f"{launcher} --debug " + r"My\ Cool\ Factory"))
+    project = installation.app / ".My Cool Factory"
+    assert (project / "save.sfmd").read_bytes() == b"existing project"
+    assert (project / ".project-source").read_text().strip() == str(source.resolve())
+    assert_success(installation.run("--debug", source.name, "--newin"))
+    assert not (installation.app / ".My Cool Factory.sfmd").exists()
+    assert not (installation.app / "My Cool Factory.sfmd.sfmd").exists()
+
+    drafts = installation.root / "My Drafts"
+    drafts.mkdir()
+    assert_success(installation.shell(f"{launcher} --debug " + r"./My\ Drafts/New\ Factory"))
+    blank = installation.app / ".New Factory"
+    assert blank.is_dir()
+    assert not (blank / "save.sfmd").exists()
+    assert (blank / ".project-source").read_text().strip() == str(drafts.resolve() / "New Factory.sfmd")
+
+
 def test_default_debug_java_flags_and_exit_status(installation: Installation) -> None:
     help_result = installation.run("--help")
     assert_success(help_result)
     assert [line for line in help_result.stdout.splitlines() if line.endswith(":")] == ["Usage:", "Options:"]
-    assert "Example: ./satisfactory-modeler.zsh somefile.sfmd" in help_result.stdout
+    assert "Example: ./satisfactory-modeler.zsh somefile\n" in help_result.stdout
     assert "Run without arguments to open the project picker in Terminal." in help_result.stdout
     assert "--debug" in help_result.stdout and "--fupdate" in help_result.stdout
     assert help_result.stdout.count("--help") == 1
@@ -478,7 +530,7 @@ def test_workspace_collisions_and_invalid_arguments(installation: Installation) 
 
     no_file = installation.run("--newin")
     assert no_file.returncode != 0
-    assert "requires a .sfmd filename" in no_file.stderr
+    assert "requires a project name" in no_file.stderr
     forced = installation.run("--fupdate", "Start.sfmd")
     assert forced.returncode != 0
     assert not (installation.root / "updater-called").exists()

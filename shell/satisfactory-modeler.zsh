@@ -63,12 +63,28 @@ normalize_etag() {
   print -r -- "${raw_etag}"
 }
 
+move_picker_choice() {
+  local index=${picker_labels[(Ie)$BUFFER]}
+  local step=1
+  if [[ "${WIDGET}" == modeler-previous-project ]]; then
+    step=-1
+    if (( index == 0 )); then
+      index=1
+    fi
+  fi
+
+  index=$(( (index - 1 + step + ${#picker_labels}) % ${#picker_labels} + 1 ))
+  BUFFER="${picker_labels[index]}"
+  CURSOR=${#BUFFER}
+}
+
 select_project() {
   local last_pid="${APP_DIR}/modeler.pid"
   local last_name="" last_file="" default_label="default autosave"
   local marker workspace name pid_file source_file
   local -a projects=()
-  local file choice index
+  local file choice index input_prompt
+  local use_editor=false
 
   # Existing PID files record the order in which sessions were launched.
   for marker in "${APP_DIR}"/.*/.project-source(N.); do
@@ -95,30 +111,64 @@ select_project() {
     projects+=("${file}")
   done
 
+  local -a picker_labels=("Resume last session (${default_label})" "Default autosave (save.sfmd)")
+  for file in "${projects[@]}"; do
+    picker_labels+=("${file:t}")
+  done
+
+  if [[ "${TERM:-dumb}" != dumb ]] && zmodload zsh/zle 2>/dev/null; then
+    zle -N modeler-next-project move_picker_choice
+    zle -N modeler-previous-project move_picker_choice
+    bindkey -N modeler-picker emacs
+    bindkey -M modeler-picker '^I' modeler-next-project
+    bindkey -M modeler-picker '^[[B' modeler-next-project
+    bindkey -M modeler-picker '^[OB' modeler-next-project
+    bindkey -M modeler-picker '^[[A' modeler-previous-project
+    bindkey -M modeler-picker '^[OA' modeler-previous-project
+    use_editor=true
+  fi
+
   print -u2 -- "Satisfactory Modeler projects"
-  print -u2 -- "  0) Default autosave (save.sfmd)"
+  print -ru2 -- "  r) ${picker_labels[1]}"
+  print -ru2 -- "  0) ${picker_labels[2]}"
   for (( index = 1; index <= ${#projects}; index++ )); do
     print -ru2 -- "  ${index}) ${projects[index]:t}"
   done
+  if [[ "${use_editor}" == true ]]; then
+    print -u2 -- "Use Tab or Up/Down to move through choices."
+  fi
 
+  input_prompt="Open project [Enter: ${default_label}, q: quit] "
   while true; do
-    print -nru2 -- "Open project [Enter: ${default_label}, q: quit] "
-    if ! IFS= read -r choice || [[ "${choice}" == q ]]; then
+    choice=""
+    if [[ "${use_editor}" == true ]]; then
+      vared -e -M modeler-picker -t /dev/fd/0 -p "${input_prompt//\%/%%}" choice || exit 0
+    else
+      print -nru2 -- "${input_prompt}"
+      IFS= read -r choice || exit 0
+    fi
+    if [[ "${choice}" == q ]]; then
       exit 0
     fi
-    if [[ -z "${choice}" ]]; then
+    if [[ -z "${choice}" || "${choice}" == r || "${choice}" == "${picker_labels[1]}" ]]; then
       PROJECT_NAME="${last_name}"
       PROJECT_FILE="${last_file}"
       return 0
     fi
-    if [[ "${choice}" == 0 ]]; then
+    if [[ "${choice}" == 0 || "${choice}" == "${picker_labels[2]}" ]]; then
       return 0
+    fi
+    if [[ "${choice}" != <-> ]]; then
+      index=${picker_labels[(Ie)$choice]}
+      if (( index > 2 )); then
+        choice=$(( index - 2 ))
+      fi
     fi
     if [[ "${choice}" == <-> ]] && (( choice >= 1 && choice <= ${#projects} )); then
       PROJECT_ARG="${projects[choice]}"
       return 0
     fi
-    print -u2 -- "Enter a listed number, press Enter to resume, or type q to quit."
+    print -u2 -- "Choose a listed project, press Enter to resume, or type q to quit."
   done
 }
 
@@ -150,36 +200,36 @@ while [[ $# -gt 0 ]]; do
 Satisfactory Modeler launcher
 
 Usage:
-  ./satisfactory-modeler.zsh [options] [file.sfmd]
+  ./satisfactory-modeler.zsh [options] [project]
 
 Options:
   --debug    Run attached and keep logs in this terminal
   --fupdate  Force-download the latest satisfactory-modeler.zip and extract it
-  --newin    Open a named project in a separate instance (requires file.sfmd)
+  --newin    Open a named project in a separate instance (requires a project name)
   --help     Show this help page
 
-Example: ./satisfactory-modeler.zsh somefile.sfmd
+Example: ./satisfactory-modeler.zsh somefile
 Run without arguments to open the project picker in Terminal.
 EOF
       exit 0
       ;;
-    *.[sS][fF][mM][dD])
+    *)
+      if [[ -z "$1" || ( "$1" == -* && "$1" != *.[sS][fF][mM][dD] ) ]]; then
+        print -u2 -- "Error: Unknown argument: $1"
+        exit 1
+      fi
       if [[ -n "${PROJECT_ARG}" ]]; then
-        print -u2 -- "Error: Specify one .sfmd file per launch."
+        print -u2 -- "Error: Specify one project per launch."
         exit 1
       fi
       PROJECT_ARG="$1"
-      ;;
-    *)
-      print -u2 -- "Error: Unknown argument: $1"
-      exit 1
       ;;
   esac
   shift
 done
 
 if [[ "${NEW_INSTANCE}" == true && -z "${PROJECT_ARG}" ]]; then
-  print -u2 -- "Error: --newin requires a .sfmd filename."
+  print -u2 -- "Error: --newin requires a project name."
   exit 1
 fi
 
@@ -194,6 +244,9 @@ if [[ -n "${PROJECT_ARG}" ]]; then
   fi
   if [[ "${PROJECT_ARG}" != */* ]]; then
     PROJECT_ARG="${APP_DIR}/${PROJECT_ARG}"
+  fi
+  if [[ "${PROJECT_ARG}" != *.[sS][fF][mM][dD] ]]; then
+    PROJECT_ARG="${PROJECT_ARG}.sfmd"
   fi
   PROJECT_NAME="${PROJECT_ARG:t:r}"
   if [[ -z "${PROJECT_NAME}" || "${PROJECT_NAME}" == . || "${PROJECT_NAME}" == .. ]]; then

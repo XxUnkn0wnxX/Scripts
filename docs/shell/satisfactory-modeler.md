@@ -66,9 +66,9 @@ Open the project picker in Terminal.
 zsh shell/satisfactory-modeler.zsh
 ```
 
-The picker lists `.sfmd` files directly inside `modeler/`. Enter a number to open a file, press **Enter** on an empty line to resume the most recently launched session, or choose **0** for the default `modeler/save.sfmd` session. With no launch history, **Enter** opens the default session. Type **q** to quit. The picker is built into the launcher and uses zsh.
+The picker lists existing `.sfmd` files directly inside `modeler/`. Use **Tab** or **Up/Down** to move through the choices, then press **Enter**. You can also type a number. Choose **Resume last session** or press **Enter** on an empty line to resume the most recently launched session. Choose **0** for the default `modeler/save.sfmd` session. With no launch history, resuming opens the default session. Type **q** to quit. The picker is built into the launcher and uses zsh.
 
-`--debug` keeps logging attached when you use the picker. An explicit `.sfmd` path opens directly. `--help` shows usage and `--fupdate` starts the forced update directly. With redirected input, a launch without a filename opens the default session.
+`--debug` keeps logging attached when you use the picker. Passing a project name or path opens it directly. `--help` shows usage and `--fupdate` starts the forced update directly. With redirected input, a launch without a filename opens the default session.
 
 Run attached with logs:
 
@@ -85,13 +85,13 @@ zsh shell/satisfactory-modeler.zsh --fupdate
 ## Open Projects In Separate Windows
 
 ```zsh
-zsh shell/satisfactory-modeler.zsh "Factory A.sfmd"
+zsh shell/satisfactory-modeler.zsh "Factory A"
 zsh shell/satisfactory-modeler.zsh --newin "Factory B.sfmd"
 ```
 
-Passing a filename is enough to open a project. `--newin` is optional. A bare filename refers to a file in `modeler/`. A relative path containing a slash starts from your current directory. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
+Passing a filename is enough to open a project. `--newin` is optional. The launcher adds `.sfmd` when you omit it. A bare filename refers to a file in `modeler/`. A relative path containing a slash starts from your current directory. You can also quote a full path or drag the file into Terminal to enter a path with escaped spaces.
 
-On its first launch, a project opens the existing `.sfmd` or starts blank if the named file is missing. For `Factory A.sfmd`, the launcher stores working files and `Factory A.pid` in `modeler/.Factory A/`. Its window and process names are `Satisfactory Modeler - Factory A`. Opening the same project again resumes its autosave after the previous window exits. Named launches use the existing installation and skip update checks.
+To start a blank project, pass a new name on the command line. On its first launch, a project opens the existing `.sfmd` or starts blank if the named file is missing. For `Factory A.sfmd`, the launcher stores working files and `Factory A.pid` in `modeler/.Factory A/`. Its window and process names are `Satisfactory Modeler - Factory A`. Opening the same project again resumes its autosave after the previous window exits. Named launches use the existing installation and skip update checks.
 
 Use Modeler's **Export** command to create or update the named `.sfmd`. To put a different filename in its own autosave folder, open it through the launcher. Importing in an existing window keeps that window's autosave folder.
 
@@ -119,7 +119,7 @@ Use Modeler's **Export** command to create or update the named `.sfmd`. To put a
     <tr>
       <td><nobr><code>--newin</code></nobr></td>
       <td>Flag</td>
-      <td>Opens a named project in its own window. Requires a <code>.sfmd</code> filename and can be combined with <code>--debug</code>.</td>
+      <td>Opens a named project in its own window. Requires a project name and can be combined with <code>--debug</code>.</td>
     </tr>
     <tr>
       <td><nobr><code>--help</code></nobr></td>
