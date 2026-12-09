@@ -94,12 +94,22 @@ else: raise AssertionError(name)
 '''
 
 
+HTML_PREFIX = '<div id="warning-external-access" hidden>Security Risk</div>\n'
+PROMOTION = ('    <div id="can-upgrade-from-mono" hidden class="alert alert-info" role="alert">\n'
+             '        <strong>Standalone version of Jackett is now available - Mono not required</strong>\n'
+             '        To upgrade to the standalone version of Jackett, click here.\n'
+             '    </div>\n')
+HTML_SUFFIX = '<div id="unrelated-notice">Another notice</div>\n'
+HTML_ORIGINAL = HTML_PREFIX + PROMOTION + HTML_SUFFIX
+HTML_PATCHED = HTML_PREFIX + HTML_SUFFIX
+
+
 def bundle(directory: Path, version: str, marker: str):
     directory.mkdir(parents=True)
     for name in ("JackettConsole.exe", "JackettUpdater.exe", "Jackett.Common.dll"):
         (directory / name).write_text(version)
     (directory / "Content").mkdir()
-    (directory / "Content/index.html").write_text("upstream")
+    (directory / "Content/index.html").write_text(HTML_ORIGINAL)
     (directory / "Content/custom.js").write_text(marker)
     (directory / "Definitions").mkdir()
     (directory / "Definitions/upstream.yml").write_text("id: upstream\n")
@@ -165,6 +175,7 @@ class Fixture:
         assert (self.target/"Definitions/stale.yml").exists()
     def assert_installed(self):
         assert (self.target/"Content/custom.js").read_text()=="vanilla"
+        assert (self.target/"Content/index.html").read_text()==HTML_PATCHED
         assert not (self.target/"Definitions/stale.yml").exists()
         assert (self.target/"JackettConsole.exe").read_text()=="0.25.118"
         assert self.backup.stat().st_mode & 0o777 == 0o600
@@ -191,7 +202,9 @@ def test_full_replacement_and_state(f, state):
     f.assert_installed()
     assert f.calls()[:2]==["metadata auth","download"]
     actions=f.service_actions()
-    if state=="running": assert len(actions)==2 and actions[0].startswith("bootout") and actions[1].startswith("bootstrap")
+    if state=="running":
+        assert len(actions)==2 and actions[0].startswith("bootout") and actions[1].startswith("bootstrap")
+        assert "Unloading launch agent Jackett" in result.stdout and "Reloading launch agent Jackett" in result.stdout
     else: assert not actions and "Unloading launch agent" not in result.stdout and "Reloading launch agent" not in result.stdout
     assert "fixture-token" not in result.stdout+result.stderr
 
@@ -217,6 +230,7 @@ def test_custom_agent_directory_and_filename(f):
 def test_anonymous_noop_then_same_version_drift(f):
     for p in (f.target/"JackettConsole.exe",f.target/"JackettUpdater.exe",f.target/"Jackett.Common.dll"): p.write_text("0.25.118")
     (f.target/"Content/custom.js").write_text("vanilla")
+    (f.target/"Content/index.html").write_text(HTML_PATCHED)
     (f.target/"Definitions/stale.yml").unlink()
     f.set_state("running")
     result=f.run()
@@ -227,6 +241,35 @@ def test_anonymous_noop_then_same_version_drift(f):
     result=f.run()
     assert result.returncode==0, result.stdout+result.stderr
     f.assert_installed()
+
+
+def test_same_version_promotion_only_drift_replaces_then_noop(f):
+    for p in (f.target/"JackettConsole.exe", f.target/"JackettUpdater.exe", f.target/"Jackett.Common.dll"):
+        p.write_text("0.25.118")
+    (f.target/"Content/custom.js").write_text("vanilla")
+    (f.target/"Definitions/stale.yml").unlink()
+    f.set_state("running")
+    result=f.run()
+    assert result.returncode==0, result.stdout+result.stderr
+    assert (f.target/"Content/index.html").read_text()==HTML_PATCHED
+    assert [c.split()[0] for c in f.service_actions()]==["bootout","bootstrap"]
+    with tarfile.open(f.backup) as tf:
+        assert tf.extractfile("Jackett-Mono/Content/index.html").read()==HTML_ORIGINAL.encode()
+    backup_before=f.backup.read_bytes()
+    result=f.run()
+    assert result.returncode==0 and "already matches upstream" in result.stdout
+    assert [c.split()[0] for c in f.service_actions()]==["bootout","bootstrap"]
+    assert f.backup.read_bytes()==backup_before
+
+
+@pytest.mark.parametrize("markup", [HTML_PATCHED, HTML_PREFIX + PROMOTION.replace("<strong>", "<div><strong>").replace("</strong>", "</strong></div>") + HTML_SUFFIX])
+def test_absent_or_changed_promotion_is_not_broadly_removed(f, markup):
+    (f.root/"upstream/Content/index.html").write_text(markup)
+    f.release("0.25.118")
+    result=f.run()
+    assert result.returncode==0, result.stdout+result.stderr
+    assert (f.target/"Content/index.html").read_text()==markup
+    assert ("markup changed" in result.stdout)==(markup!=HTML_PATCHED)
 
 
 @pytest.mark.parametrize("case", ["digest", "duplicate_asset", "symlink", "traversal", "wrong_version"])

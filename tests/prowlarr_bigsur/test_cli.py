@@ -272,8 +272,8 @@ def test_loaded_idle_agent_is_restored_after_actual_unload(env):
     assert hashlib.sha256(plist.read_bytes()).hexdigest() == before
     calls = env["log"].read_text()
     assert "launchctl bootout" in calls and "launchctl bootstrap" in calls
-    assert f"Prowlarr patch: Unloading launch agent gui/{os.getuid()}/local.test.prowlarr" in result.stdout
-    assert f"Prowlarr patch: Reloading launch agent gui/{os.getuid()}/local.test.prowlarr" in result.stdout
+    assert "Prowlarr patch: Unloading launch agent local.test.prowlarr" in result.stdout
+    assert "Prowlarr patch: Reloading launch agent local.test.prowlarr" in result.stdout
 
 
 @pytest.mark.parametrize("failure", ["before", "after"])
@@ -492,8 +492,8 @@ def test_download_preserves_agent_state_and_custom_plist(env, family, loaded):
     assert ("launchctl bootstrap" in calls) == loaded
     if loaded:
         assert str(custom) in next(line for line in calls.splitlines() if "launchctl bootstrap" in line)
-        assert f"Prowlarr patch: Unloading launch agent gui/{os.getuid()}/local.test.prowlarr" in result.stdout
-        assert f"Prowlarr patch: Reloading launch agent gui/{os.getuid()}/local.test.prowlarr" in result.stdout
+        assert "Prowlarr patch: Unloading launch agent local.test.prowlarr" in result.stdout
+        assert "Prowlarr patch: Reloading launch agent local.test.prowlarr" in result.stdout
     else:
         assert "Prowlarr patch: Unloading launch agent " not in result.stdout
         assert "Prowlarr patch: Reloading launch agent " not in result.stdout
@@ -643,8 +643,8 @@ def test_user_domain_restores_exact_agent(env):
     calls = env["log"].read_text()
     assert f"launchctl bootout user/{os.getuid()}/local.test.prowlarr" in calls
     assert f"launchctl bootstrap user/{os.getuid()} {plist}" in calls
-    assert f"Prowlarr patch: Unloading launch agent user/{os.getuid()}/local.test.prowlarr" in result.stdout
-    assert f"Prowlarr patch: Reloading launch agent user/{os.getuid()}/local.test.prowlarr" in result.stdout
+    assert "Prowlarr patch: Unloading launch agent local.test.prowlarr" in result.stdout
+    assert "Prowlarr patch: Reloading launch agent local.test.prowlarr" in result.stdout
 
 
 def test_custom_agent_directory_and_filename(env):

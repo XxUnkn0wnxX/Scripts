@@ -3,7 +3,7 @@ set -euo pipefail
 unsetopt xtrace
 umask 077
 
-# Update the official, unmodified Jackett Mono release on older macOS.
+# Update the official Jackett Mono release on older macOS; hide its standalone promotion.
 # Editable defaults; exported values are optional overrides.
 JACKETT_INSTALL_DIR="${JACKETT_INSTALL_DIR:-$HOME/Apps/Jackett-Mono}"
 JACKETT_XDG_CONFIG_HOME="${JACKETT_XDG_CONFIG_HOME:-$HOME/Library/Application Support}"
@@ -16,6 +16,7 @@ usage() {
   cat <<'HELP'
 Usage: jackett_bigsur.zsh [--help]
 Download and verify the latest stable, complete official Jackett Mono release.
+Hide the standalone-upgrade promotion in the web interface (no other notices).
 Unchanged bundles are a no-op; same-version modified bundles are replaced.
 The matching running LaunchAgent is stopped and restored. Missing/unloaded
 agents stay unloaded; a registered idle agent must be unloaded manually.
@@ -40,7 +41,7 @@ if (( $# )); then
   usage >&2; exit 2
 fi
 [[ "$JACKETT_MANAGE_LAUNCH_AGENT" == true || "$JACKETT_MANAGE_LAUNCH_AGENT" == false ]] || die 'JACKETT_MANAGE_LAUNCH_AGENT must be true or false'
-for tool in curl jq mono monodis tar gzip shasum diff lsof ps osascript; do
+for tool in curl jq mono monodis tar gzip shasum diff lsof ps osascript perl; do
   command -v "$tool" >/dev/null 2>&1 || die "Required command not found: $tool"
 done
 [[ "$JACKETT_MANAGE_LAUNCH_AGENT" == false ]] || command -v launchctl >/dev/null 2>&1 || die 'launchctl not found'
@@ -100,6 +101,27 @@ validate_bundle() {
   common="$(assembly_version "$root" Jackett.Common.dll Jackett.Common)" || return 1
   [[ "$ver" == "$updater" && "$ver" == "$common" ]] || return 1
   REPLY="$ver"
+}
+
+# Remove only the informational, non-nested promotion div. Do not hide other
+# notices, alter JavaScript, or touch the live bundle during preparation.
+patch_mono_promotion() {
+  local html="$1/Content/index.html" filtered="$txn/index.patched.html"
+  if ! perl -0777 -pe '
+    my $id = qr/\s+id\s*=\s*(?:"can-upgrade-from-mono"|\x27can-upgrade-from-mono\x27)/i;
+    my $count = () = /$id/g;
+    if ($count) {
+      die "Standalone promotion markup changed\n" unless $count == 1 &&
+        s{^[ \t]*<div\b(?=[^>]*$id)[^>]*>(?:(?!<div\b|</div\b).)*</div\s*>[ \t]*(?:\r?\n|$)}{}ims;
+    }
+  ' "$html" > "$filtered"; then
+    log 'WARNING: Standalone promotion markup changed; leaving upstream HTML intact'
+    return 0
+  fi
+  if ! cmp -s "$html" "$filtered"; then
+    cat "$filtered" > "$html" || die 'Could not patch staged web interface'
+    log 'Removed standalone Mono-upgrade promotion from staged web interface'
+  fi
 }
 
 # A successful lookup of the wrong job is an error, not an unloaded service.
@@ -235,7 +257,7 @@ restore_service() {
   [[ "$REPLY" == unloaded ]] || return 1
   wait_users 1 || return 1
   startup_possible=1
-  log "Reloading launch agent $domain/$label"
+  log "Reloading launch agent $label"
   launchctl bootstrap "$domain" "$plist" || { error 'LaunchAgent bootstrap failed; inspect service state before manual recovery'; return 1; }
   restore_required=0
 }
@@ -327,19 +349,20 @@ awk 'substr($1,1,1)!="-" && substr($1,1,1)!="d"{bad=1} END{if(NR==0||bad)exit 1}
 mkdir "$txn/unpack"
 tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$txn/unpack" || die 'Release extraction failed'
 validate_bundle "$candidate" && [[ "$REPLY" == "$version" ]] || die 'Staged bundle is incomplete or version differs from release'
+patch_mono_promotion "$candidate"
 candidate_id="$(identity "$candidate")" || die 'Unable to identify staged bundle'
 if [[ "$installed" == "$version" ]]; then
   diff_rc=0; diff -qr -x .DS_Store "$target" "$candidate" > "$txn/diff" || diff_rc=$?
   (( diff_rc <= 1 )) || die 'Unable to compare installed and upstream bundles'
-  if (( diff_rc == 0 )); then log "Jackett Mono $tag already matches upstream"; exit 0; fi
-  log "Restoring exact upstream release for modified $tag bundle"
+  if (( diff_rc == 0 )); then log "Jackett Mono $tag already matches upstream with the promotion override"; exit 0; fi
+  log "Refreshing $tag bundle from upstream with the promotion override"
 fi
 
 agent_snapshot
 recheck_agent || die 'LaunchAgent state changed during preparation'
 if [[ -n "$domain" ]]; then
   restore_required=1
-  log "Unloading launch agent $domain/$label"
+  log "Unloading launch agent $label"
   launchctl bootout "$domain/$label" || die 'LaunchAgent unload failed'
   wait_unloaded || die 'LaunchAgent did not unload'
   wait_users 20 || die 'Installation remains in use'

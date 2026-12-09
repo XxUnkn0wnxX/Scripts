@@ -59,7 +59,7 @@ PROWLARR_LAUNCH_AGENT="MyProwlarr" \
 zsh shell/prowlarr_bigsur.zsh --dl stable
 ```
 
-Both local and download modes read the plist's actual label and executable. A matching loaded agent is unloaded only after the candidate has been patched and verified, then restored from the same plist in its original user domain. A loaded but idle job counts as loaded. An initially unloaded agent stays unloaded; a missing plist does not create a job. The plist, arguments and environment are preserved.
+Both local and download modes read the plist's actual label and executable. A matching loaded agent is unloaded only after the candidate has been patched and verified, then restored from the same plist in its original user domain. Unload/reload messages show the actual label (for example `Prowlarr`), not the launchd domain path. A loaded but idle job counts as loaded. An initially unloaded agent stays unloaded; a missing plist does not create a job. The plist, arguments and environment are preserved.
 
 The configured agent must point to the selected app. When working on a separate offline copy, disable handling for that invocation as shown above.
 
@@ -96,3 +96,5 @@ Run as the signed-in user with write access to the destination, its parent folde
 Automated validation covers isolated app/HOME fixtures and simulated downloads and service operations. Native Big Sur checks patch and sign disposable inert executables without running them, verifying metadata, signatures, preserved attributes and a repeat-run no-op.
 
 A live `--dl pre` smoke test on Intel Big Sur passed for **3.0.1.5752** on 2026-11-15: the full app download and backup ZIP were verified, minimum-version metadata and signatures passed, and the unchanged LaunchAgent restored a running/listening process. See the [validation record](../../.plans/agents/prowlarr-bigsur-patch/AUDIT.md). This is evidence for that release on the tested host; future releases still need runtime checks.
+
+A subsequent live `--dl pre` reinstall of **3.2.0.5840** on 2026-12-10 verified the official archive SHA-256, both minimum-version declarations, strict deep signature, previous executable in the backup ZIP, unchanged LaunchAgent/configuration and restored process with an authenticated system-status API response (HTTP 200). The unload and reload messages used the actual LaunchAgent label. See the [follow-up validation record](../../.plans/agents/jackett-mono-updater/AUDIT.md).

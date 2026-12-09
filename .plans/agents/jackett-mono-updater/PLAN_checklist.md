@@ -7,6 +7,9 @@
 - [x] T01.03 — Focused isolated validation including auth, safety, failure and service states; measured cost; no Jackett startup.
 - [x] T01.04 — Production agent unloaded, private pre-migration backup, main config and port preserved, alias/entry point migrated, old and Mono folders intact, service left unloaded.
 - [x] T01.05 — Both scripts have editable directory/name defaults, custom-directory fixtures and default state preservation; Prowlarr live service untouched.
+- [x] T01.06 — Promotion-only staged HTML removal, other notices preserved, absent/changed markup safe, repeat no-op verified; authorized live full-flow backup, unload/reload, port and exact dashboard physical HTML verified (authenticated rendering remains operator-only).
+- [x] T01.07 — Both scripts print human-readable actual labels, internal domain handling unchanged; focused success/recovery/no-op fixtures pass.
+- [x] T01.08 — Authorized live Prowlarr prerelease update verified: digest and selected family, backup, patch/signature, name-only labels, preserved plist, restored running service; publish both only after gates pass.
 
 ## G02 — Documentation
 
