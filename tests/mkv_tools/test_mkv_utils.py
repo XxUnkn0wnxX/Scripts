@@ -7152,6 +7152,11 @@ def test_mkv_utils_rotation_combines_remove_reorder_and_metadata(env):
         extra_env=extra,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    rotation_preview = result.stdout.partition("Current projection roll:")[0]
+    assert "Output track layout" in rotation_preview
+    assert "Track ID 1: audio (A_OPUS)" in rotation_preview
+    assert "Track ID 2: subtitles (S_TEXT/ASS)" in rotation_preview
+    assert "Available video output IDs:" not in rotation_preview
     assert "Rotation: output ID 0 (source ID 0) = 90 degrees" in result.stdout
     calls = [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
     assert len(calls) == 1, result.stdout + result.stderr
@@ -7181,15 +7186,31 @@ def test_mkv_utils_rotation_oracle_rejects_wrong_staged_projection(env, selected
     assert not list(env["workdir"].glob(".mkvutil-*"))
 
 
-def test_mkv_utils_rotation_dry_run_keeps_source_and_reports_selection(env):
+@pytest.mark.parametrize("edit_track", [False, True], ids=["video-selection-only", "with-track-metadata"])
+def test_mkv_utils_rotation_dry_run_keeps_source_and_reports_selection(env, edit_track):
     source = _mkv_file(env, "rotation dry.mkv")
-    original = _integration_model()
+    original = _integration_model([
+        (0, "video", "V_MPEG4/ISO/AVC", True), (1, "audio", "A_AAC", True),
+        (2, "video", "V_MPEG4/ISO/AVC", False), (3, "subtitles", "S_TEXT/UTF8", False),
+    ])
     extra = _integration_manifest(env, {source: original})
+    metadata = "4\n1\nAudio name\n" if edit_track else "\n"
     result = _run_mkv_utils(
         env, "--dry-run", fzf_responses=[[str(source)]],
-        input_data="2\n3\n0\n0\n\n", extra_env=extra,
+        input_data="2\n3\n1\n0\n0\n" + metadata, extra_env=extra,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "Available video output IDs: 0,2" in result.stdout
+    assert "Invalid IDs. Available: 0,2" in result.stderr
+    assert "mkvmerge JSON track listing" not in result.stdout
+    assert result.stdout.count("Output track layout") == int(edit_track)
+    before_metadata, _, after_metadata = result.stdout.partition("Optional metadata edits:")
+    assert "Track ID " not in before_metadata
+    if edit_track:
+        assert "Track ID 1: audio (A_AAC)" in after_metadata
+        assert "Track name:" in result.stderr and "Optional Mux metadata: 4" in result.stdout
+    else:
+        assert "Track ID " not in after_metadata
     assert "Rotation: output ID 0 (source ID 0) = 0 degrees" in result.stdout
     assert "Mux (DRYRUN) 3: rotate" in result.stdout
     assert source.read_bytes() == b"payload"

@@ -2119,7 +2119,7 @@ mkvutil_configure_category() {
   local category="$1" operations="$2" reference="${MKVUTIL_SOURCES[1]}"
   local raw="" rows="" source="" removal="" order="" metadata="" extract_ids="" expected="" settings="" signatures='{}' expected_codecs='{}'
   local -a order_ids=() removal_ids=()
-  local item="" retained_csv="" projection="" track_view="" metadata_context="" metadata_preview="" metadata_targets="" preview_yellow="" order_input="" highlight_ids="" output_map='{}'
+  local item="" retained_csv="" projection="" track_view="" metadata_context="" metadata_preview="" metadata_menu_preview="" metadata_targets="" preview_yellow="" order_input="" highlight_ids="" output_map='{}'
   local item_position=0 track_actions=1 rotation_output_ids="" rotation_ids="" rotation_source="" rotation_angle=""
   local rotation_json='{}' rotation_map='{}' rotation_reference='{}'
   local -A rotation_settings=() rotation_bindings=()
@@ -2157,7 +2157,9 @@ mkvutil_configure_category() {
     fi
     mkvutil_ascii_box 'Track configuration' "${track_header[@]}" || return 1
     print || return 1
-    display_track_info "$source" "$raw" || return 1
+    if [[ "$category:$operations" != mux:3 ]]; then
+      display_track_info "$source" "$raw" || return 1
+    fi
   fi
   case "$category" in
     edit)
@@ -2236,6 +2238,7 @@ mkvutil_configure_category() {
       metadata_context="$(_mkvutil_render_track_view "$track_view" "$MKVUTIL_TRACK_RED" "$preview_yellow" "$highlight_ids" json)" || return 1
       metadata_preview=$'--------------------------  Output track layout --------------------------\n'
       metadata_preview+="$(jq -r '.[].row' <<< "$metadata_context")" || return 1
+      [[ "$operations" == 3 ]] || metadata_menu_preview="$metadata_preview"
       if [[ ",$operations," == *,3,* ]]; then
         # Track rows deliberately omit the full model; resolve video types by
         # original ID, preserving the output IDs shown in the layout.
@@ -2244,7 +2247,11 @@ mkvutil_configure_category() {
           print -u2 -r -- 'Cannot rotate: no retained video track.'
           return 4
         fi
-        print -r -- "$metadata_preview"
+        if [[ "$operations" == 3 ]]; then
+          print -r -- "Available video output IDs: $rotation_output_ids"
+        else
+          print -r -- "$metadata_preview"
+        fi
         _mkvutil_read_track_ids 'Video output IDs to rotate: ' "$rotation_output_ids" || return $?
         rotation_ids="$REPLY"
         for item in "${(@s:,:)rotation_ids}"; do
@@ -2284,7 +2291,7 @@ mkvutil_configure_category() {
       done
       while true; do
         mkvutil_batch_metadata_requested '' || return 1
-        _mkvutil_menu_read metadata mux 'Metadata [none]: ' "$metadata_targets" "$metadata_error" "$metadata_preview" || return $?
+        _mkvutil_menu_read metadata mux 'Metadata [none]: ' "$metadata_targets" "$metadata_error" "$metadata_menu_preview" || return $?
         metadata_error=""
         case "$REPLY" in e|E) return 4 ;; esac
         metadata="$REPLY"
@@ -2297,10 +2304,10 @@ mkvutil_configure_category() {
         fi
         (( result == 0 )) || return "$result"
         metadata="$REPLY"
-        if (( MKVUTIL_UI_ACTIVE )); then
+        if (( MKVUTIL_UI_ACTIVE )) || [[ "$operations" == 3 ]]; then
           _mkvutil_ui_leave
-          # Value prompts use normal history. Carry the current output layout
-          # across instead of exposing only the older source-order listing.
+          # Show the layout with track value prompts. Rotate alone didn't
+          # need it during either the video selection or the metadata menu.
           if _mkvutil_metadata_has_scope "$metadata" track; then
             printf '\n%s\n\n' "$metadata_preview" || return 1
           fi
