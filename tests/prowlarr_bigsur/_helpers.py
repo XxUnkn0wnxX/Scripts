@@ -34,6 +34,8 @@ def run(env,*args,extra=None):
                 assert (env["root"] / arg).resolve().is_relative_to(env["root"]), "fixture app paths must stay inside the temporary root"
     variables=os.environ.copy()
     variables.update({"HOME":str(env["home"]),"PATH":f'{env["bin"]}:{os.environ["PATH"]}',"CALL_LOG":str(env["log"]),"PROWLARR_MANAGE_LAUNCH_AGENT":"false","PROWLARR_LAUNCH_AGENT":"Prowlarr","PROWLARR_BACKUP_ZIP":str(env["root"] / "Prowlarr.backup.zip")})
+    # Never use the real shell's GitHub credentials in download fixtures.
+    variables.pop("HOMEBREW_GITHUB_API_TOKEN", None)
     if extra: variables.update(extra)
     assert Path(variables["PROWLARR_BACKUP_ZIP"]).absolute().parent.resolve().is_relative_to(env["root"]), "fixture backup paths must stay inside the temporary root"
     return subprocess.run([ZSH or "zsh","-f",str(SCRIPT),*args],cwd=env["root"],env=variables,text=True,capture_output=True,timeout=20)
@@ -236,10 +238,28 @@ echo "curl $*" >> "$CALL_LOG"
 out=
 prev=
 url=
-for arg in "$@"; do [ "$prev" = out ] && out=$arg; prev=; [ "$arg" = -o ] && prev=out; case "$arg" in https://*) url=$arg;; esac; done
+header=
+for arg in "$@"; do
+ [ "$prev" = out ] && out=$arg
+ [ "$prev" = header ] && header=$arg
+ prev=
+ [ "$arg" = -o ] && prev=out
+ [ "$arg" = --header ] && prev=header
+ case "$arg" in https://*) url=$arg;; esac
+done
 case "$url" in
- https://api.github.com/*) [ "${FAIL_CURL:-}" != metadata ] || exit 22; page=$(printf '%s' "$url" | sed 's/.*page=//'); cp "$METADATA_DIR/page$page.json" "$out" ;;
- https://github.com/Prowlarr/Prowlarr/releases/download/*) [ "${FAIL_CURL:-}" != archive ] || exit 22; printf '%s' "$ARCHIVE_CONTENT" > "$out" ;;
+ https://api.github.com/*)
+  if [ -n "$HOMEBREW_GITHUB_API_TOKEN" ]; then
+   [ "$header" = @- ] || exit 22
+   IFS= read -r auth || exit 22
+   [ "$auth" = "Authorization: Bearer $HOMEBREW_GITHUB_API_TOKEN" ] || exit 22
+   echo "metadata authenticated" >> "$CALL_LOG"
+  else
+   [ -z "$header" ] || exit 22
+  fi
+  [ "${FAIL_CURL:-}" != metadata ] || exit 22
+  page=$(printf '%s' "$url" | sed 's/.*page=//'); cp "$METADATA_DIR/page$page.json" "$out" ;;
+ https://github.com/Prowlarr/Prowlarr/releases/download/*) [ -z "$header" ] || exit 22; [ "${FAIL_CURL:-}" != archive ] || exit 22; printf '%s' "$ARCHIVE_CONTENT" > "$out" ;;
  *) exit 1 ;;
 esac
 ''',

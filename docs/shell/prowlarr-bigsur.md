@@ -72,6 +72,8 @@ It then applies a recursive ad hoc signature, strictly verifies the staged and i
 
 Downloads come from [official Prowlarr GitHub releases](https://github.com/Prowlarr/Prowlarr/releases). The highest numeric release in the requested stable/prerelease family is selected, excluding drafts. The full app asset ends in `.osx-app-core-x64.zip`; the similarly named loose Core `.tar.gz` is excluded. A GitHub-provided SHA256 digest is checked when available. Metadata requests and archive downloads have bounded timeouts.
 
+If `HOMEBREW_GITHUB_API_TOKEN` is already exported in your shell, the updater uses it to authenticate GitHub release metadata requests and avoid the lower anonymous API rate limit. The token is not printed, passed as a command-line argument, or sent with archive downloads. Without a token, metadata requests remain anonymous. No GitHub CLI login is required.
+
 ## Backups and Recovery
 
 Each replacement keeps **one `/Applications/Prowlarr.backup.zip`** containing the previous app. The script creates a new archive separately, validates it, then atomically replaces the existing backup ZIP. Temporary uncompressed originals are cleaned up after successful archival/installation. A per-destination lock prevents overlapping runs of this script. `PROWLARR_BACKUP_ZIP` can select a different archive path.

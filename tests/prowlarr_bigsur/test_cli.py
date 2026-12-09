@@ -229,18 +229,35 @@ def test_download_selects_latest_family_and_unconditionally_replaces(env, family
     assert (env["root"] / "Prowlarr.backup.zip").exists()
 
 
-def test_release_enumeration_paginates_and_never_uses_core_tarball(env):
+@pytest.mark.parametrize("token", ["", "fake-homebrew-token-for-test"])
+def test_release_enumeration_paginates_and_never_uses_core_tarball(env, token):
     target = env["root"] / "Prowlarr.app"
     downloaded = app(env["root"] / "download-source.app", "from-page-two")
     fillers = [_release(f"1.{i}.0", prerelease=False) for i in range(100)]
     page2 = [_release("9.0.0", prerelease=False)]
     metadata = _metadata(env, fillers, page2)
-    result = run(env, "--dl", "stable", str(target), extra={"METADATA_DIR": str(metadata), "ARCHIVE_CONTENT": "abc", "DOWNLOAD_APP": str(downloaded)})
+    result = run(env, "--dl", "stable", str(target), extra={"HOMEBREW_GITHUB_API_TOKEN": token, "METADATA_DIR": str(metadata), "ARCHIVE_CONTENT": "abc", "DOWNLOAD_APP": str(downloaded)})
     assert result.returncode == 0, result.stderr
     assert "9.0.0" in result.stdout
     assert "n=100" not in result.stdout
     assert (target / "Contents/MacOS/Prowlarr").read_text() == "from-page-two"
-    assert "page=2" in env["log"].read_text()
+    calls = env["log"].read_text()
+    assert "page=2" in calls
+    assert calls.count("metadata authenticated") == (2 if token else 0)
+    if token:
+        assert token not in result.stdout + result.stderr + calls
+
+
+def test_multiline_api_token_is_rejected_before_request(env):
+    target = app(env["root"] / "Prowlarr.app", "original")
+    token = "fake-token\nX-Extra: header"
+    result = run(env, "--dl", "stable", str(target), extra={"HOMEBREW_GITHUB_API_TOKEN": token})
+    assert result.returncode != 0
+    assert "invalid HOMEBREW_GITHUB_API_TOKEN" in result.stderr
+    calls = env["log"].read_text()
+    assert "curl " not in calls
+    assert "fake-token" not in result.stdout + result.stderr + calls
+    assert (target / "Contents/MacOS/Prowlarr").read_text() == "original"
 
 
 def test_loaded_idle_agent_is_restored_after_actual_unload(env):
@@ -521,20 +538,26 @@ def test_external_bundle_members_are_refused(env, member):
     assert "codesign" not in (env["log"].read_text() if env["log"].exists() else "")
 
 
-@pytest.mark.parametrize("phase", ["metadata", "archive"])
-def test_transfer_failure_preserves_existing_app_and_loaded_agent(env, phase):
+@pytest.mark.parametrize("phase,token", [("metadata", ""), ("metadata", "fake-homebrew-token-for-test"), ("archive", "")])
+def test_transfer_failure_preserves_existing_app_and_loaded_agent(env, phase, token):
     target = app(env["root"] / "Prowlarr.app", "keep-existing")
     _agent(env, target)
     state = env["root"] / "job-state"
     state.write_text("loaded")
     downloaded = app(env["root"] / "download-source.app", "must-not-install")
     metadata = _metadata(env, [_release("2.10.0", prerelease=False)])
-    result = run(env, "--dl", "stable", str(target), extra={"FAIL_CURL": phase, "METADATA_DIR": str(metadata), "ARCHIVE_CONTENT": "abc", "DOWNLOAD_APP": str(downloaded), "PROWLARR_MANAGE_LAUNCH_AGENT": "true", "JOB_STATE_FILE": str(state), "LOADED_EXEC": str(target / "Contents/MacOS/Prowlarr")})
+    result = run(env, "--dl", "stable", str(target), extra={"HOMEBREW_GITHUB_API_TOKEN": token, "FAIL_CURL": phase, "METADATA_DIR": str(metadata), "ARCHIVE_CONTENT": "abc", "DOWNLOAD_APP": str(downloaded), "PROWLARR_MANAGE_LAUNCH_AGENT": "true", "JOB_STATE_FILE": str(state), "LOADED_EXEC": str(target / "Contents/MacOS/Prowlarr")})
     assert result.returncode != 0
     assert (target / "Contents/MacOS/Prowlarr").read_text() == "keep-existing"
     assert state.read_text() == "loaded"
     assert "launchctl bootout" not in env["log"].read_text()
     assert not (env["root"] / "Prowlarr.backup.zip").exists()
+    if phase == "metadata":
+        assert "GitHub release metadata request failed" in result.stderr
+    if token:
+        calls = env["log"].read_text()
+        assert "metadata authenticated" in calls
+        assert token not in result.stdout + result.stderr + calls
 
 
 def test_ambiguous_app_assets_are_refused(env):

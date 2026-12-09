@@ -22,6 +22,7 @@ Set it to false to skip all agent handling. PROWLARR_LAUNCH_AGENT=Prowlarr
 selects ~/Library/LaunchAgents/Prowlarr.plist; a .plist suffix is optional.
 
 Downloads are saved in ~/Downloads with the selected upstream filename.
+Release metadata uses HOMEBREW_GITHUB_API_TOKEN when exported (optional).
 One backup ZIP is kept at /Applications/Prowlarr.backup.zip; override with
 PROWLARR_BACKUP_ZIP. New archives replace existing files after validation.
 Ctrl+C restores before startup; after startup may have occurred, the new
@@ -287,9 +288,17 @@ validate_bundle() {
 
 download_release() {
   local page=1 all="$txn/releases.json" response="$txn/page.json" n
+  local authorization="" github_token="${HOMEBREW_GITHUB_API_TOKEN:-}"
+  local -a metadata_headers=()
+  if [[ -n "$github_token" ]]; then
+    [[ "$github_token" != *$'\n'* && "$github_token" != *$'\r'* ]] || { fail "invalid HOMEBREW_GITHUB_API_TOKEN"; return 1; }
+    authorization="Authorization: Bearer $github_token"
+    metadata_headers=(--header @-)
+  fi
   print '[]' > "$all"
   while (( page <= 20 )); do
-    curl --fail --silent --show-error --connect-timeout 15 --max-time 60 "https://api.github.com/repos/Prowlarr/Prowlarr/releases?per_page=100&page=$page" -o "$response" || { fail "GitHub release metadata request failed"; return 1; }
+    # Keep credentials out of argv, disable curlrc tracing/redirects, and authenticate metadata only.
+    curl --disable --fail --silent --show-error --connect-timeout 15 --max-time 60 "${metadata_headers[@]}" "https://api.github.com/repos/Prowlarr/Prowlarr/releases?per_page=100&page=$page" -o "$response" <<< "$authorization" || { fail "GitHub release metadata request failed (check HOMEBREW_GITHUB_API_TOKEN and GitHub API rate limits)"; return 1; }
     jq -e 'type == "array"' "$response" >/dev/null || { fail "invalid release metadata response"; return 1; }
     n="$(jq 'length' "$response")"
     jq -s '.[0] + .[1]' "$all" "$response" > "$all.next" && mv "$all.next" "$all" || { fail "could not collect release metadata"; return 1; }
