@@ -2250,7 +2250,10 @@ mkvutil_configure_category() {
           return 4
         fi
         if [[ "$operations" == 3 ]]; then
-          print -r -- "Available video output IDs: $rotation_output_ids"
+          jq -r --arg ids "$rotation_output_ids" '
+            ($ids|split(",")) as $allowed |
+            "Video tracks:", (.[] | select(.display_id as $id | $allowed | index($id)!=null) | .row)
+          ' <<< "$metadata_context" || return 1
         else
           print -r -- "$metadata_preview"
         fi
