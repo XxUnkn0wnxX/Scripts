@@ -156,9 +156,8 @@ _mkvutil_track_view() {
   local raw="$1" removed="${2-}" final_ids="${3-}" mode="${4:-source}" details="${5-}"
   jq -ec --arg removed "$removed" --arg final "$final_ids" --arg mode "$mode" --arg details "$details" '
     def rotation_details:
-      .properties |
-      (if has("projection_pose_roll") then "\(.projection_pose_roll // 0) degrees" else "not set (0 degrees)" end) as $roll |
-      " — rotation \($roll); projection type \(.projection_type // 0), yaw \(.projection_pose_yaw // 0), pitch \(.projection_pose_pitch // 0)";
+      (.properties.projection_pose_roll // 0 | if . == floor then floor else . end) as $roll |
+      " — rotation \($roll)°";
     def row($id):
       (if $id==null then "Track:" else "Track ID \($id):" end) + " \(.type) (\(.properties.codec_id))"
       + (if (.properties.track_name // "")!="" then " [\(.properties.track_name)]" else "" end)
