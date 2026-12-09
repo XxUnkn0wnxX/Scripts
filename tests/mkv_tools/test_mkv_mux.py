@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
+
+import pytest
 
 from _mkv_helpers import (
     _command_argv,
@@ -34,12 +38,209 @@ def _mkv_file(env: dict[str, Path], name: str) -> Path:
     return path
 
 
+def _rotation_stream(angle: float, track_id: str = "0x7", *, mirror: bool = False):
+    c = round(math.cos(math.radians(angle)) * 65536)
+    s = round(math.sin(math.radians(angle)) * 65536)
+    a, b = (-c, s) if mirror else (c, -s)
+    return {
+        "id": track_id, "width": 360, "height": 240, "disposition": {"attached_pic": 0},
+        "side_data_list": [{"side_data_type": "Display Matrix", "rotation": angle,
+                            "displaymatrix": f"\n00000000: {a} {b} 0\n00000001: {s} {c} 0\n00000002: 0 0 1073741824\n"}],
+    }
+
+
+def _rotation_probes(env, source, source_streams, output_streams, *, container="mov,mp4,m4a,3gp,3g2,mj2", tracks=None):
+    manifest = env["workdir"] / ".rotation-probes.json"
+    manifest.write_text(json.dumps({
+        source.name: {"streams": source_streams, "format": {"format_name": container}},
+        f"{source.stem}_temp.mkv": {"streams": output_streams, "format": {"format_name": "matroska,webm"}},
+    }))
+    variables = {"TEST_FAKE_ROTATION_PROBES": str(manifest)}
+    if tracks is not None:
+        identification = env["workdir"] / ".rotation-identification.json"
+        identification.write_text(json.dumps({str(source): {
+            "container": {"type": "MP4/QuickTime" if "mov" in container else "Matroska"},
+            "tracks": tracks,
+        }}))
+        variables["TEST_FAKE_MKVMERGE_JSON_BY_PATH"] = str(identification)
+    return variables
+
+
+@pytest.mark.parametrize("choice,mode,override,expected", [
+    ("1", (), None, -90),
+    ("1", ("--nsafe",), "0", 0),
+    ("1", (), "270", -90),
+    ("2", (), None, -90),
+    ("2", ("--nsafe",), "90", 90),
+    ("2", (), "0", 0),
+])
+def test_mkv_mux_rotation_preservation_and_absolute_override(env, choice, mode, override, expected):
+    source = _mkv_file(env, "rotate.mov")
+    native_tracks = [{"id": 2, "type": "video", "properties": {"number": 7}}]
+    extra = _rotation_probes(env, source, [_rotation_stream(-90)], [_rotation_stream(expected)], tracks=native_tracks)
+    args = (*mode, *(("--rotate", override) if override is not None else ()))
+    result = _run_mkv_mux(env, *args, fzf_responses=[[source.name]],
+                          input_data=f"{choice}\n" + ("N\n" if choice == "1" else ""), extra_env=extra)
+    out = source.with_suffix(".mkv") if mode else source.with_name("rotate_remuxed (1).mkv")
+    assert out.exists(), result.stdout + result.stderr
+    assert source.read_text() == "payload"
+    if choice == "1":
+        call = _command_argv(env, "ffmpeg")[-1]
+        assert call[call.index("-c") + 1] == "copy"
+        if override is None:
+            assert "-display_rotation:v:0" not in call
+        else:
+            assert call[call.index("-display_rotation:v:0") + 1] == str(expected)
+            assert call.index("-display_rotation:v:0") < call.index("-i")
+    else:
+        call = next(call for call in _command_argv(env, "mkvmerge") if "-o" in call)
+        assert call[call.index("--projection-pose-roll") + 1] == f"2:{expected}"
+
+
+def test_mkv_mux_rotation_mkvmerge_maps_nonsequential_quicktime_track_ids(env):
+    source = _mkv_file(env, "multi.mov")
+    native = [{"id": 5, "type": "video", "properties": {"number": 19}},
+              {"id": 2, "type": "video", "properties": {"number": 7}}]
+    extra = _rotation_probes(env, source, [_rotation_stream(-90), _rotation_stream(45, "0x13")],
+                             [_rotation_stream(45), _rotation_stream(-90, "0x2")], tracks=native)
+    result = _run_mkv_mux(env, fzf_responses=[[source.name]], input_data="2\n", extra_env=extra)
+    assert (env["workdir"] / "multi_remuxed (1).mkv").exists(), result.stdout + result.stderr
+    call = next(call for call in _command_argv(env, "mkvmerge") if "-o" in call)
+    assert [call[i + 1] for i, arg in enumerate(call) if arg == "--projection-pose-roll"] == ["5:45", "2:-90"]
+
+
+def test_mkv_mux_rotation_generic_container_preserves_mirror_and_roll(env):
+    source = _mkv_file(env, "generic.avi")
+    stream = _rotation_stream(-90, mirror=True)
+    extra = _rotation_probes(env, source, [stream], [stream], container="avi",
+                             tracks=[{"id": 3, "type": "video", "properties": {"number": 7}}])
+    identification = Path(extra["TEST_FAKE_MKVMERGE_JSON_BY_PATH"])
+    native = json.loads(identification.read_text())
+    native[str(source)]["container"]["type"] = "AVI"
+    identification.write_text(json.dumps(native))
+    result = _run_mkv_mux(env, fzf_responses=[[source.name]], input_data="2\n", extra_env=extra)
+    assert source.with_name("generic_remuxed (1).mkv").exists(), result.stdout + result.stderr
+    call = next(call for call in _command_argv(env, "mkvmerge") if "-o" in call)
+    assert call[call.index("--projection-pose-roll") + 1] == "3:-90"
+    assert call[call.index("--projection-pose-yaw") + 1] == "3:180"
+
+
+def test_mkv_mux_rotation_native_matroska_default_does_not_override_projection(env):
+    source = _mkv_file(env, "native.mkv")
+    stream = _rotation_stream(90, mirror=True)
+    extra = _rotation_probes(env, source, [stream], [stream], container="matroska,webm",
+                             tracks=[{"id": 0, "type": "video", "properties": {"projection_pose_yaw": 180, "projection_pose_roll": 90}}])
+    result = _run_mkv_mux(env, fzf_responses=[[source.name]], input_data="2\n", extra_env=extra)
+    assert source.with_name("native_remuxed (1).mkv").exists(), result.stdout + result.stderr
+    call = next(call for call in _command_argv(env, "mkvmerge") if "-o" in call)
+    assert not any(arg.startswith("--projection-") for arg in call)
+
+
+@pytest.mark.parametrize("choice", ["1", "2"])
+def test_mkv_mux_rotation_validation_refuses_to_overwrite_when_lost(env, choice):
+    source = _mkv_file(env, "rotation-lost.mov")
+    target = source.with_suffix(".mkv")
+    target.write_bytes(b"sentinel")
+    extra = _rotation_probes(env, source, [_rotation_stream(-90)], [_rotation_stream(0)],
+                             tracks=[{"id": 0, "type": "video", "properties": {"number": 7}}])
+    result = _run_mkv_mux(env, "--nsafe", fzf_responses=[[source.name]],
+                          input_data=f"{choice}\n" + ("N\n" if choice == "1" else "") + "Y\n", extra_env=extra)
+    assert "Output rotation differs" in result.stderr
+    assert target.read_bytes() == b"sentinel"
+    assert source.read_text() == "payload"
+    assert not (env["workdir"] / "rotation-lost_temp.mkv").exists()
+
+
+@pytest.mark.parametrize("choice", ["1", "2"])
+@pytest.mark.parametrize("clear", [False, True])
+def test_mkv_mux_small_nonzero_rotation_is_not_equivalent_to_unset(env, choice, clear):
+    source = _mkv_file(env, "tiny-rotation.mov")
+    extra = _rotation_probes(env, source, [_rotation_stream(0.005)], [_rotation_stream(0.005 if clear else 0)],
+                             tracks=[{"id": 0, "type": "video", "properties": {"number": 7}}])
+    result = _run_mkv_mux(env, *(("--rotate", "0") if clear else ()),
+                          fzf_responses=[[source.name]], input_data=f"{choice}\n" + ("N\n" if choice == "1" else ""), extra_env=extra)
+    assert "Output rotation differs" in result.stderr
+    assert not source.with_name("tiny-rotation_remuxed (1).mkv").exists()
+
+
+@pytest.mark.parametrize("preserved", [False, True])
+def test_mkv_mux_ffmpeg_native_projection_not_exported_by_ffprobe_is_verified(env, preserved):
+    source = _mkv_file(env, "projection.mkv")
+    # FFprobe omits a display matrix for rectangular projections with pitch.
+    stream = _rotation_stream(0)
+    del stream["side_data_list"]
+    properties = {"projection_pose_roll": 90, "projection_pose_pitch": 10}
+    extra = _rotation_probes(env, source, [stream], [stream], container="matroska,webm",
+                             tracks=[{"id": 0, "type": "video", "properties": properties}])
+    identification = Path(extra["TEST_FAKE_MKVMERGE_JSON_BY_PATH"])
+    native = json.loads(identification.read_text())
+    native[str(source.with_name("projection_temp.mkv"))] = {
+        "container": {"type": "Matroska"},
+        "tracks": [{"id": 0, "type": "video", "properties": properties if preserved else {}}],
+    }
+    identification.write_text(json.dumps(native))
+    result = _run_mkv_mux(env, "--nsafe", fzf_responses=[[source.name]], input_data="1\nN\nY\n", extra_env=extra)
+    if preserved:
+        assert "Created file: projection.mkv" in result.stdout
+    else:
+        assert "Output projection differs; target unchanged" in result.stderr
+        assert source.read_text() == "payload"
+    assert not source.with_name("projection_temp.mkv").exists()
+
+
+@pytest.mark.parametrize("requested,actual_angle", [(1, 0.999335), (37, 36.999815)])
+def test_mkv_mux_ffmpeg_native_flat_override_accepts_display_matrix_quantization(env, requested, actual_angle):
+    source = _mkv_file(env, "native-angle.mkv")
+    extra = _rotation_probes(env, source, [_rotation_stream(-90)], [_rotation_stream(actual_angle)],
+                             container="matroska,webm",
+                             tracks=[{"id": 0, "type": "video", "properties": {"projection_pose_roll": -90}}])
+    identification = Path(extra["TEST_FAKE_MKVMERGE_JSON_BY_PATH"])
+    native = json.loads(identification.read_text())
+    native[str(source.with_name("native-angle_temp.mkv"))] = {
+        "container": {"type": "Matroska"},
+        "tracks": [{"id": 0, "type": "video", "properties": {"projection_pose_roll": actual_angle}}],
+    }
+    identification.write_text(json.dumps(native))
+    result = _run_mkv_mux(env, "--rotate", str(requested), fzf_responses=[[source.name]], input_data="1\nN\n", extra_env=extra)
+    assert source.with_name("native-angle_remuxed (1).mkv").exists(), result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("args", [("--rotate",), ("--rotate", "bad"), ("--rotate", "361"), ("--rotate", "1+2")])
+def test_mkv_mux_invalid_rotate_rejected_before_selection(env, args):
+    result = _run_mkv_mux(env, *args)
+    assert result.returncode == 1 and "--rotate requires" in result.stderr
+    assert not _command_argv(env, "fzf")
+
+
+def test_mkv_mux_rotate_refused_for_volume_boost(env):
+    result = _run_mkv_mux(env, "--rotate", "90", input_data="3\n")
+    assert result.returncode == 1 and "only to Choices 1 and 2" in result.stderr
+    assert not _command_argv(env, "fzf")
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_mkv_mux_mkvmerge_cover_art_only_default_keeps_legacy_remux_path(env, override):
+    source = _mkv_file(env, "cover.m4a")
+    cover = {"id": "0x2", "width": 240, "height": 360, "disposition": {"attached_pic": 1}}
+    extra = _rotation_probes(env, source, [cover], [])
+    result = _run_mkv_mux(env, *(("--rotate", "90") if override else ()),
+                          fzf_responses=[[source.name]], input_data="2\n", extra_env=extra)
+    writers = [call for call in _command_argv(env, "mkvmerge") if "-o" in call]
+    if override:
+        assert not writers and "Cannot safely determine video rotation" in result.stderr
+    else:
+        assert len(writers) == 1
+        assert source.with_name("cover_remuxed (1).mkv").exists(), result.stdout + result.stderr
+
+
 def test_mkv_mux_help_shows_options(env: dict[str, Path]):
     result = _run_mkv_mux(env, "--help")
 
     assert result.returncode == 0
     assert "Usage:" in result.stdout
     assert "--debug" in result.stdout
+    assert "--rotate" in result.stdout and "-360 to 360" in result.stdout
+    assert "-90 or 270" in result.stdout and "fine adjustments" in result.stdout
     assert "1) Remux to MKV (ffmpeg)" in result.stdout
     assert "2) Remux to MKV (mkvmerge)" in result.stdout
     assert "3) Volume Boost" in result.stdout

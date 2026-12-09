@@ -73,9 +73,9 @@ Before processing, `e`/`E` goes Back, or exits silently at the main menu. Ctrl+C
 | Category | Actions | Use it for |
 | --- | --- | --- |
 | **[1. Matroska Edit](#edit)** | `1` forced flag · `2` default flag · `3` language · `4` track name · `5` title | Metadata-only edits with `mkvpropedit`. |
-| **[2. Matroska Mux](#mux)** | `1` remove tracks · `2` reorder tracks | One remux per eligible file, optionally with metadata. |
+| **[2. Matroska Mux](#mux)** | `1` remove tracks · `2` reorder tracks · `3` rotate video tracks | One remux per eligible file, optionally with metadata. |
 | **[3. Matroska Extract](#extract)** | `1` attachments · `2` selected tracks | Extract either or both kinds of content. |
-| **[4. Matroska Analyze](#analyze)** | Select files | Compare track IDs and media formats. |
+| **[4. Matroska Analyze](#analyze)** | Select files | Compare track IDs, media formats and video rotation. |
 
 The last required answer starts preflight and then the eligible queue automatically. There is no separate review/run menu. After processing, the final report prints and the script exits.
 
@@ -88,6 +88,8 @@ Select any combination of actions `1-5`. For track actions, enter the target IDs
 Choose `5` alone to go directly to the title prompt. Preparation records file identities without scanning their track layouts; each write rechecks the file and verifies the resulting container title. Selected files may have different track layouts. When title is combined with track actions, the existing listing and track checks still apply.
 
 Edit modifies files in place and groups the chosen metadata changes into one `mkvpropedit` operation per file. Its report gives final results without between-file elapsed-time blocks.
+
+Track metadata edits leave video projection and rotation untouched. The existing track verification also checks that projection properties remain unchanged; the title-only shortcut still edits and verifies only the container title.
 
 <details>
 <summary>Example: set both flags on the same tracks</summary>
@@ -123,7 +125,7 @@ Title [clear]: My series
 
 ### 🎬 Mux
 
-Choose removal, reorder or `1,2` to combine them. Removal is configured first. Both operations use **original source IDs**. Optional metadata is included in the same `mkvmerge` remux. Successful output is validated before replacing the selected source.
+Choose removal, reorder, rotate, or any combination (for example `1-3`). Removal is configured first, then reorder and rotation. Removal and reorder use **original source IDs**; rotation and optional metadata use the configured **output IDs**. All selected operations are included in the same `mkvmerge` remux. Successful output is validated before replacing the selected source.
 
 Without removal, the source extension is preserved. With removal, retained content determines the output:
 
@@ -138,13 +140,39 @@ Enter reorder IDs as a comma list with at least two distinct IDs. Ranges and `0:
 
 The preview shows the complete resulting track list. Dropped tracks appear in soft red without a selectable ID. Explicitly requested tracks whose positions change appear gold; tracks moved automatically and all retained tracks in remove-only mode keep their normal colour. Colour needs no extra dependency. Redirected output, `NO_COLOR=1` and `TERM=dumb` stay plain; oversized previews use normal scrollback.
 
-Optional Mux track metadata uses **output IDs** from that final layout. Track options use the same list and colours, carried into value entry with the current track's description repeated at each prompt. The utility maps output IDs back to their original source tracks internally. With reorder, track metadata targets the resolved reorder list, including an automatically prepended `0`; tracks appended automatically are not included. With removal alone, each track metadata action asks for its own output IDs. A removed track cannot be selected.
+Optional Mux track metadata uses **output IDs** from that final layout. Track options use the same list and colours, carried into value entry with the current track's description repeated at each prompt. The utility maps output IDs back to their original source tracks internally. With reorder, track metadata targets the resolved reorder list, including an automatically prepended `0`; tracks appended automatically are not included. Without reorder, each track metadata action asks for its own output IDs. A removed track cannot be selected.
 
-Title metadata is container-wide: choosing `5` alone goes directly to its value without another track listing or ID prompt. Mux still performs its normal removal/reorder analysis and checks; selecting Title adds no track targets.
+Title metadata is container-wide: choosing `5` alone goes directly to its value without another track listing or ID prompt. Mux still performs its normal structural and rotation checks; selecting Title adds no track targets.
 
 At `Metadata [none]:`, press Enter to skip metadata and begin preflight.
 
 Before processing, Mux compares each selected file with the reference's complete original track layout, including tracks not selected for changes. The shared matching rule below applies. Removal also requires matching total track counts by default. `--bypass` silently permits extra tracks for removal; every expected ID must still match. Missing IDs, output-target mismatches and late source changes also skip the file.
+
+#### Rotate video tracks
+
+If Action `3` is not selected, every retained video's existing projection and rotation are preserved. Selecting it lets you enter one or more **retained video output IDs** from the final layout, then specify a separate absolute playback angle for each. Removed tracks, audio and subtitles cannot be rotation targets. Positive degrees are counter-clockwise, negative degrees are clockwise; enter signed whole degrees from -360 to 360. Common values are `0` or ±360 (clear), `90` or `-270` (counter-clockwise), `-90` or `270` (clockwise), and ±180 (upside down). Whole-degree fine adjustments are also supported, but some players only support right-angle playback rotations. Unselected videos keep their own source rotation, including in a multi-file batch.
+
+Only the Rotate action adds a rotation eligibility check: each targeted video's existing rotation must match the corresponding reference video. Unset and 0° are equivalent. Files with a different targeted source angle are skipped while eligible files continue. The check also applies when Rotate is combined with removal, reorder or metadata. Rotation does not affect eligibility for ordinary Edit, removal, reorder or Extract without Rotate.
+
+Rotation is written as Matroska projection metadata without encoding the video. The same staged validation and publication protections used by other Mux operations apply, including checking the retained tracks' projection properties. The override is for ordinary flat video; mirrored, spherical or other non-flat input projections cannot be overridden inadvertently. A compatible player is needed to display the rotation. Dry-run reports the planned angles without writing anything.
+
+<details>
+<summary>Example: remove, reorder, rotate and edit title together</summary>
+
+```text
+Category: 2
+Actions: 1-3
+Remove IDs: 1
+Track order: 4,3
+Video output IDs to rotate: 0
+Rotation for output ID 0 (degrees, counter-clockwise): -90
+Metadata [none]: 5
+Title: Corrected orientation
+```
+
+Here, retained source video ID `0` maps to output ID `0`. The other retained tracks follow the requested order. The file is remuxed once, and the source is only replaced after successful validation.
+
+</details>
 
 <details>
 <summary>Example: remove and reorder, then edit the resulting output tracks</summary>
@@ -172,6 +200,8 @@ Each per-track value is asked once and reused across eligible files. Source trac
 Choose attachments, track IDs or both. Attachment extraction needs no IDs or track configuration: it collects every attachment from each file's own attachment list into a shared `Attachments/` folder beside them. Same-name regular attachment files overwrite in selected-file order, which is useful for collecting one common set of fonts or images.
 
 Track extraction asks for original IDs and checks only that those IDs exist in each selected file. Track types, formats and counts can differ; each output uses that file's own track format. Existing regular outputs with the same filename and extension are replaced on a repeat pass. Companion formats stay together: VobSub includes `.sub` and `.idx`; WavPack may also produce `.wvc`. Preflight rejects unsafe attachment names, destinations that alias selected media and output collisions. Extraction stages outputs before publication.
+
+Extraction and Analyze never modify the Matroska source. Extracted raw elementary video streams cannot carry container-only Matroska projection metadata; use Mux to retain playback rotation in a container.
 
 Extract reports between-file progress. In a combined job, its elapsed-time and ETA block covers the track-extraction stage; the final report covers the complete job. Attachment-only and track-only jobs report their own stage.
 
@@ -203,17 +233,17 @@ OtherFont.otf
 
 ### 🔎 Analyze
 
-Select files in the usual picker. The first usable file becomes the reference. Analyze shows an **Analysing** indicator while it scans, then prints one track listing and reports filenames that differ or could not be inspected. It uses the same track-matching rule as processing; listing order does not matter. Analyze does not create a processing queue or write files.
+Select files in the usual picker. The first usable file becomes the reference. Analyze shows an **Analysing** indicator while it scans, then prints one track listing, including the reference video rotation, and reports filenames that differ or could not be inspected. It uses the same ID/type/format matching rule as processing, with an additional video projection comparison by original track ID; listing order does not matter. A video with a different playback rotation from the corresponding reference video counts as a mismatch. A missing roll matches an explicit 0°. It differs from a nonzero roll. Rotation mismatches are reported separately from track-layout mismatches, but a file with both counts only once. Analyze does not create a processing queue or write files.
 
 ## 🛡️ Back, validation and stopping
 
 Inputs are checked before processing: selected IDs must exist, flags accept only `0` or `1`, and languages accept supported tags such as `eng` or `fr-CA`. Track-ID lists may include ranges, such as `1,3,4-6`; reorder uses comma lists only. Invalid input repeats the prompt. Blank names or titles clear that value.
 
-Across Edit, Mux and Analyze, track matching uses the **original ID and media format**: ASS matches ASS, SSA matches SSA, SRT matches SRT, and audio formats such as AAC must match. Video must remain video, but its codec may differ. Compression, bitrate, names, languages and default/forced flags do not decide compatibility. Metadata values you explicitly request are checked separately after writing. Extract checks requested ID existence only; attachment extraction has no track-matching requirement.
+Across Edit, Mux and Analyze, track matching uses the **original ID and media format**: ASS matches ASS, SSA matches SSA, SRT matches SRT, and audio formats such as AAC must match. Video must remain video, but its codec may differ. Compression, bitrate, names, languages and default/forced flags do not decide compatibility. Analyze additionally compares video rotation and projection; the Mux Rotate action additionally checks the selected video's existing reference angle. Otherwise Edit and Mux preserve each file's own rotation without comparing it for eligibility. Metadata values you explicitly request are checked separately after writing. Extract checks requested ID existence only; attachment extraction has no track-matching requirement.
 
 A file that fails its required track checks is skipped as a whole while eligible files continue. Before each real Edit, Mux or Extract job, the source is checked against its inspected snapshot and applicable track requirements. **Working** appears during quiet preparation; native tool messages show progress once processing starts.
 
-Back from configuration prompts clears the pending file selection and settings, then returns to the relevant action menu. Back from an action menu returns to the main categories. The optional Mux metadata **field** is an exception: `e` returns to metadata choices while preserving the selected files, removal and reorder settings. Choosing `e` at the optional metadata list returns to Mux actions and resets the pending Mux job. Once processing starts, `e` is not a control key.
+Back from configuration prompts clears the pending file selection and settings, then returns to the relevant action menu. Back from an action menu returns to the main categories. The optional Mux metadata **field** is an exception: `e` returns to metadata choices while preserving the selected files, removal, reorder and rotation settings. Choosing `e` at the optional metadata list returns to Mux actions and resets the pending Mux job. Once processing starts, `e` is not a control key.
 
 To enter a literal track name or title of `e`/`E`, type `\e`/`\E`.
 
@@ -259,8 +289,8 @@ Files Done: 1; Files Remaining: 1
 | Where you enter `e`/`E` | Back destination |
 | --- | --- |
 | Edit setting or Extract IDs | Its action menu; files and settings reset. |
-| Mux removal/order field | Mux actions; files and settings reset. |
-| Optional Mux metadata field | Metadata choices; files, removal and order retained. |
+| Mux removal/order/rotation field | Mux actions; files and settings reset. |
+| Optional Mux metadata field | Metadata choices; files, removal, order and rotation retained. |
 | Optional Mux metadata list | Mux actions; files and settings reset. |
 | Any action menu | Main categories. |
 | Main category menu | Exit. |

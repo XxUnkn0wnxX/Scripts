@@ -96,6 +96,7 @@ thread_count=8  # Hard-coded to use 8 threads
 max_concurrent_jobs=4  # Hard-coded max concurrent ffmpeg jobs for volume boost
 ceiling_limiter_default="alimiter=limit=0.99:attack=20:release=20"
 use_debug=false
+rotate_override=""
 selected_aac_encoder=""
 typeset -a selected_aac_encoder_args=()
 # ——————————————————————————————
@@ -195,11 +196,203 @@ remove_temp_dir() {
   rm -rf "$temp_dir"
 }
 
+# A rotation override is an absolute display angle, not a video filter.
+normalize_rotation() {
+  local value="$1" magnitude="" angle=0
+  [[ "$value" =~ '^[+-]?[0-9]{1,3}$' ]] || return 1
+  magnitude="${value#[+-]}"
+  (( angle = 10#$magnitude, angle <= 360 )) || return 1
+  [[ "$value" != -* ]] || (( angle = -angle ))
+  (( angle <= 180 )) || (( angle -= 360 ))
+  (( angle >= -180 )) || (( angle += 360 ))
+  print -r -- "$angle"
+}
+
+# Read actual display-matrix side data for any supported container. The
+# integer rotation reported by ffprobe truncates fractional angles; the
+# matrix itself also distinguishes a reflection from a pure rotation.
+probe_display_rotation() {
+  local raw=""
+  raw="$(ffprobe -v error -select_streams v \
+    -show_entries 'format=format_name:stream=id,width,height:stream_disposition=attached_pic:stream_side_data=side_data_type,displaymatrix,rotation' \
+    -of json "$1" < /dev/null)" || return 1
+  jq -ce '
+    def orientation:
+      [.side_data_list[]? | select(has("displaymatrix") or has("rotation"))] as $matrices |
+      if ($matrices|length)==0 then {roll:0,yaw:0,complex:false}
+      elif ($matrices|length)!=1 or ($matrices[0].displaymatrix|type)!="string" then
+        {roll:0,yaw:0,complex:true}
+      else ($matrices[0].displaymatrix|split("\n")|map(select(contains(":")) |
+        sub("^[^:]*:";"")|[scan("-?[0-9]+")|tonumber])|add) as $m |
+        if ($m|length)!=9 or $m[2]!=0 or $m[5]!=0 or ($m[0]==0 and $m[1]==0) then
+          {roll:0,yaw:0,complex:true}
+        elif ($m[0]==$m[4] and -$m[1]==$m[3]) or (-$m[0]==$m[4] and $m[1]==$m[3]) then
+          {roll:(atan2($m[3];$m[4])*180/3.141592653589793),
+           yaw:(if $m[0]==$m[4] and -$m[1]==$m[3] then 0 else 180 end),complex:false}
+        else {roll:0,yaw:0,complex:true} end
+      end;
+    if (.streams|type)!="array" or (.format.format_name|type)!="string" then error("invalid rotation probe") else . end |
+    {format:.format.format_name, videos:[.streams|to_entries[] | .key as $ordinal | .value | . as $s | orientation +
+      {id:($s.id // ""),dimensions:("\($s.width)x\($s.height)"),attached:($s.disposition.attached_pic==1),
+       ordinal:$ordinal,spherical:any($s.side_data_list[]?; (.side_data_type // "" | test("spherical";"i")))}]}
+  ' <<< "$raw"
+}
+
+# Selection differs intentionally: FFmpeg maps v:0, mkvmerge keeps all video
+# tracks. Cover-art streams are not mkvmerge video tracks.
+rotation_expectation() {
+  local probe="$1" tool="$2"
+  jq -ce --arg tool "$tool" --arg override "$rotate_override" '
+    . as $probe |
+    (.videos | if $tool=="ffmpeg" then .[:1] else map(select(.attached|not)) end) |
+    # Choice 2 historically accepted audio files with attached cover art.
+    # Preserve that native remux path, but never pretend there is a target
+    # video track when an override was requested.
+    if length==0 and ($tool!="mkvmerge" or $override!="" or ($probe.videos|length)==0)
+    then error("no video to rotate") else . end |
+    if $override!="" then
+      if any(.[]; .spherical or .complex or .yaw!=0) then error("rotation override requires ordinary flat video")
+      else map(.roll=($override|tonumber)|.yaw=0) end
+    elif any(.[]; .complex) then error("unsupported display transformation")
+    else . end
+  ' <<< "$probe"
+}
+
+verify_display_rotation() {
+  local candidate="$1" expected="$2" tool="$3" actual="" rotated=""
+  # Ordinary unrotated files retain the existing fast path. Always verify
+  # explicitly requested zero as well, since it must clear old rotation.
+  rotated="$(jq -r 'any(.[]; .roll!=0 or .yaw!=0)' <<< "$expected")" || return 1
+  [[ -n "$rotate_override" || "$rotated" == true ]] || return 0
+  actual="$(probe_display_rotation "$candidate")" || return 1
+  jq -e --argjson expected "$expected" --arg tool "$tool" '
+    def absval: if .<0 then -. else . end;
+    (.videos | if $tool=="ffmpeg" then .[:1] else map(select(.attached|not)) end) as $actual |
+    ($actual|length)==($expected|length) and
+    all(range(0; $expected|length); . as $i |
+      (($actual[$i].roll-$expected[$i].roll)|absval) as $delta |
+      ($actual[$i].complex|not) and $actual[$i].yaw==$expected[$i].yaw and
+      (($actual[$i].roll==0)==($expected[$i].roll==0)) and
+      ($delta<0.01 or (($delta-360)|absval)<0.01))
+  ' <<< "$actual" >/dev/null
+}
+
+# mkvmerge IDs are not FFmpeg stream indexes. For QuickTime/MP4, identify
+# videos by the container track number; for other formats use a unique
+# dimension match (or a single video). Refuse ambiguous differing rotations.
+build_merge_rotation_args() {
+  local source_file="$1" probe="$2" expected="$3" raw="" rows="" mapped="" tid="" roll="" yaw="" rotated="" container=""
+  merge_rotation_args=()
+  rotated="$(jq -r 'any(.[]; .roll!=0 or .yaw!=0)' <<< "$expected")" || return 1
+  [[ -n "$rotate_override" || "$rotated" == true ]] || return 0
+  raw="$(mkvmerge -J "$source_file" < /dev/null)" || return 1
+  # Matroska-to-Matroska remuxing preserves its native projection elements.
+  container="$(jq -er '.container.type' <<< "$raw")" || return 1
+  [[ -n "$rotate_override" || "$container" != Matroska ]] || return 0
+  mapped="$(jq -ce --argjson probe "$probe" --argjson expected "$expected" --arg override "$rotate_override" '
+    def hex_id:
+      if type=="string" and test("^0x[0-9a-fA-F]+$") then
+        sub("^0x";"")|ascii_downcase|explode|reduce .[] as $n (0; . * 16 + (if $n<58 then $n-48 else $n-87 end))
+      elif type=="string" and test("^[0-9]+$") then tonumber else null end;
+    [.tracks[]|select(.type=="video")] as $tracks |
+    if ($tracks|length)!=($expected|length) or ($tracks|length)==0 then error("video track count differs") else . end |
+    if any($expected[]; .spherical) then error("cannot set flat rotation on spherical video") else . end |
+    if any($tracks[]; (.properties.projection_type // 0)!=0 or
+                      (.properties.projection_pose_pitch // 0)!=0 or
+                      (.properties.projection_private // "")!="")
+    then error("cannot flatten an existing native projection") else . end |
+    if $override!="" then
+      if any($tracks[]; (.properties.projection_pose_yaw // 0)!=0)
+      then error("rotation override requires ordinary flat video") else
+        [$tracks[]|{id:.id,roll:($override|tonumber),yaw:0}] end
+    else
+      [ $tracks[] | . as $track |
+        (if ($expected|length)==1 then $expected
+         elif ($probe.format|split(",")|index("mov"))!=null then
+           [$expected[]|select((.id|hex_id)==$track.properties.number)]
+         else [$expected[]|select(.dimensions==$track.properties.pixel_dimensions)] end) as $matches |
+        if ($matches|length)==0 or ([$matches[]|[.roll,.yaw]]|unique|length)!=1 then
+          error("ambiguous video track rotation")
+        else {id:$track.id,angle:$matches[0],matches:($matches|length)} end
+      ] as $mapped |
+      if ($mapped|map(.angle.ordinal)|unique|length)!=($expected|length) then
+        # Without usable track numbers, only identical transforms on all
+        # videos can be assigned without guessing their correspondence.
+        if ([$expected[]|[.roll,.yaw]]|unique|length)!=1 then error("ambiguous video track mapping") else . end
+      else . end |
+      [$mapped[] | {id:.id,roll:.angle.roll,yaw:.angle.yaw}]
+    end
+  ' <<< "$raw")" || return 1
+  rows="$(jq -er '.[]|[.id,.roll,.yaw]|@tsv' <<< "$mapped")" || return 1
+  while IFS=$'\t' read -r tid roll yaw; do
+    [[ -n "$tid" && -n "$roll" && -n "$yaw" ]] || return 1
+    merge_rotation_args+=(--projection-type "$tid:0" --projection-pose-roll "$tid:$roll")
+    [[ "$yaw" == 0 ]] || merge_rotation_args+=(--projection-pose-yaw "$tid:$yaw")
+  done <<< "$rows"
+  # Native output uses mkvmerge's video listing order, not ffprobe's
+  # global stream indexes; validate the same assignment that was requested.
+  expected_rotation="$mapped"
+}
+
+# FFprobe cannot expose every native Matroska projection as a display matrix
+# (e.g. rectangular projection with nonzero pitch). Protect those fields too;
+# a successful FFmpeg exit alone is not proof that the projection survived.
+native_video_projection() {
+  local raw=""
+  raw="$(mkvmerge -J "$1" < /dev/null)" || return 1
+  jq -ce '[.tracks[]|select(.type=="video")]|first|.properties |
+    if type!="object" then error("missing native video projection") else
+    {type:(.projection_type // 0),private:(.projection_private // ""),yaw:(.projection_pose_yaw // 0),
+     pitch:(.projection_pose_pitch // 0),roll:(.projection_pose_roll // 0)} end |
+    if (.type|type)=="number" and (.private|type)=="string" and
+      all(.yaw,.pitch,.roll; type=="number") then . else error("invalid native projection") end' <<< "$raw"
+}
+
+prepare_ffmpeg_native_projection() {
+  local source_file="$1" probe="$2" native="" matroska="" attached="" has_projection=""
+  expected_native_projection=""
+  attached="$(jq -r '.videos[0].attached' <<< "$probe")" || return 1
+  if [[ "$attached" == true ]]; then
+    [[ -z "$rotate_override" ]]
+    return $?
+  fi
+  matroska="$(jq -r '.format|split(",")|index("matroska")!=null' <<< "$probe")" || return 1
+  [[ "$matroska" == true ]] || return 0
+  native="$(native_video_projection "$source_file")" || return 1
+  if [[ -n "$rotate_override" ]]; then
+    jq -e '.type==0 and .yaw==0 and .pitch==0 and .private==""' <<< "$native" >/dev/null || return 1
+    native="$(jq -ce --arg angle "$rotate_override" '.roll=($angle|tonumber)' <<< "$native")" || return 1
+    expected_native_projection="$native"
+  else
+    has_projection="$(jq -r '.type!=0 or .private!="" or .yaw!=0 or .pitch!=0 or .roll!=0' <<< "$native")" || return 1
+    [[ "$has_projection" != true ]] || expected_native_projection="$native"
+  fi
+}
+
+verify_ffmpeg_native_projection() {
+  local candidate="$1" expected="$2" actual=""
+  [[ -n "$expected" ]] || return 0
+  actual="$(native_video_projection "$candidate")" || return 1
+  printf '%s\n' "$expected" "$actual" | jq -es '
+    .[0] as $expected | .[1] as $actual |
+    def close_angle($a;$b;$epsilon):
+      ($a-$b) as $d | (($a==0)==($b==0)) and (($d - (($d/360)|round)*360)|fabs)<$epsilon;
+    # Rectangular display matrices quantize the angle via 16.16 coefficients.
+    # Spherical/non-planar native angles do not use that representation.
+    (if $expected.type==0 and $expected.pitch==0 and
+      ($expected.yaw==0 or ($expected.yaw|fabs)==180) then 0.002 else 0.00005 end) as $roll_epsilon |
+    $expected.type==$actual.type and $expected.private==$actual.private and
+    close_angle($expected.yaw;$actual.yaw;0.00005) and close_angle($expected.pitch;$actual.pitch;0.00005) and
+    close_angle($expected.roll;$actual.roll;$roll_epsilon)
+  ' >/dev/null
+}
+
 # Function to remux a video file to MKV, replacing the original file
 remux_to_mkv() {
   local source_file="$1"
   local temp_file="${source_file%.*}_temp.mkv"
-  local output_file
+  local output_file rotation_probe="" expected_rotation=""
+  local -a merge_rotation_args=()
 
   if [ "$safe_mode_write" = true ]; then
     # In safe mode, generate a new output file name to avoid overwriting
@@ -228,19 +421,26 @@ remux_to_mkv() {
     esac
   fi
 
+  if ! rotation_probe="$(probe_display_rotation "$source_file")" ||
+     ! expected_rotation="$(rotation_expectation "$rotation_probe" mkvmerge)" ||
+     ! build_merge_rotation_args "$source_file" "$rotation_probe" "$expected_rotation"; then
+    echo "Error: Cannot safely determine video rotation for $source_file." >&2
+    return 1
+  fi
+
   echo "Remuxing $source_file to $temp_file..."
   # In non-safe mode, disable Ctrl+C so mkvmerge can't be interrupted (no sanitize warnings)
   TEMP_FILE="$temp_file"
   MKVMERGE_RUNNING=true
   if [ "$safe_mode_write" != true ]; then
     stty intr ''
-    mkvmerge -o "$temp_file" "$source_file" < /dev/null &
+    mkvmerge -o "$temp_file" "${merge_rotation_args[@]}" "$source_file" < /dev/null &
     MKVMERGE_PID=$!
     wait $MKVMERGE_PID
     ret=$?
     stty intr ^C
   else
-    mkvmerge -o "$temp_file" "$source_file" < /dev/null &
+    mkvmerge -o "$temp_file" "${merge_rotation_args[@]}" "$source_file" < /dev/null &
     MKVMERGE_PID=$!
     wait $MKVMERGE_PID
     ret=$?
@@ -253,6 +453,12 @@ remux_to_mkv() {
   fi
   if [ $ret -eq 1 ]; then
     echo "Warning: mkvmerge completed with warnings."
+  fi
+  if ! verify_display_rotation "$temp_file" "$expected_rotation" mkvmerge; then
+    echo "Error: Output rotation differs; target unchanged." >&2
+    rm -f "$temp_file"
+    TEMP_FILE=""
+    return 1
   fi
   echo "Remuxing completed: $temp_file"
 
@@ -269,7 +475,8 @@ remux_to_mkv_ffmpeg() {
   local ceiling_limiter="$3"
   local base="${source_file%.*}"
   local temp_file="${base}_temp.mkv"
-  local output_file
+  local output_file rotation_probe="" expected_rotation="" expected_native_projection=""
+  local -a rotation_input_args=()
 
   # ——————————————————————— output filename logic ———————————————————————
   if [[ "$safe_mode_write" == "true" ]]; then
@@ -293,12 +500,20 @@ remux_to_mkv_ffmpeg() {
     esac
   fi
 
+  if ! rotation_probe="$(probe_display_rotation "$source_file")" ||
+     ! expected_rotation="$(rotation_expectation "$rotation_probe" ffmpeg)" ||
+     ! prepare_ffmpeg_native_projection "$source_file" "$rotation_probe"; then
+    echo "Error: Cannot safely determine video rotation for $source_file." >&2
+    return 1
+  fi
+  [[ -z "$rotate_override" ]] || rotation_input_args=(-display_rotation:v:0 "$rotate_override")
+
   TEMP_FILE="$temp_file"
   WORK_DIR=""
 
   # ——————— copy-only if user chose not to re-encode audio ———————
   if [[ ! "$replace_audio_tracks" =~ ^[Yy]$ ]]; then
-    ffmpeg -nostdin -y -i "$source_file" \
+    ffmpeg -nostdin -y "${rotation_input_args[@]}" -i "$source_file" \
       -map "0:v:0" \
       -map "0:a?" \
       -map "0:s?" \
@@ -393,6 +608,7 @@ remux_to_mkv_ffmpeg() {
 
     # Final merge
     ffmpeg -nostdin -y \
+      "${rotation_input_args[@]}" \
       -i "$source_file" \
       "${ffmpeg_inputs[@]}" \
       -map "0:v:0" \
@@ -416,6 +632,20 @@ remux_to_mkv_ffmpeg() {
     [[ $ret -ne 0 ]] && { rm -f "$temp_file"; TEMP_FILE=""; WORK_DIR=""; return $ret; }
   fi
 
+  if ! verify_display_rotation "$temp_file" "$expected_rotation" ffmpeg; then
+    echo "Error: Output rotation differs; target unchanged." >&2
+    rm -f "$temp_file"
+    TEMP_FILE=""
+    WORK_DIR=""
+    return 1
+  fi
+  if ! verify_ffmpeg_native_projection "$temp_file" "$expected_native_projection"; then
+    echo "Error: Output projection differs; target unchanged. Use Choice 2 to preserve native Matroska projection." >&2
+    rm -f "$temp_file"
+    TEMP_FILE=""
+    WORK_DIR=""
+    return 1
+  fi
   # Move temp to final output
   mv "$temp_file" "$output_file"
   echo "Created file: $output_file"
@@ -831,7 +1061,7 @@ canonicalize_volume_changes() {
 
 print_help() {
   cat <<EOF
-Usage: ${SCRIPT_NAME} [--climit] [--nsafe] [--debug] [working_directory]
+Usage: ${SCRIPT_NAME} [--climit] [--nsafe] [--debug] [--rotate degrees] [working_directory]
        ${SCRIPT_NAME} --help
 
 Interactive Matroska remux and audio volume tool.
@@ -840,6 +1070,13 @@ Arguments:
   --debug               Print the selected AAC encoder before options 1 and 3 encode.
   --climit              Enable the extra ceiling limiter prompt for audio re-encode paths.
   --nsafe               Disable safe mode and allow in-place/non-safe writes.
+  --rotate degrees      Override video display rotation for Choices 1 and 2.
+                        Signed whole degrees (-360 to 360); positive is
+                        counter-clockwise. 0 or +/-360 clears rotation;
+                        90 = counter-clockwise, -90 or 270 = clockwise,
+                        +/-180 = upside down, -270 = 90. Whole-degree
+                        fine adjustments are accepted; playback support
+                        depends on the player. No video encode.
   --help, -h            Show this help page and exit.
   working_directory     Directory to scan instead of the current directory.
 
@@ -863,6 +1100,8 @@ Notes:
   - With no working_directory argument, the script uses the current directory.
   - Safe mode is on by default and writes new filenames instead of overwriting originals.
   - Use --nsafe to allow non-safe writes and overwrite prompts when a target MKV already exists.
+  - Choices 1 and 2 preserve supported source display rotation by default.
+  - Rotation is playback metadata; the player must support Matroska rotation.
 EOF
 }
 
@@ -882,17 +1121,24 @@ while [ $# -gt 0 ]; do
     --nsafe|-nsafe)
       safe_mode_write=false
       ;;
+    --rotate)
+      if (( $# < 2 )) || ! rotate_override="$(normalize_rotation "$2")"; then
+        echo "Error: --rotate requires signed whole degrees between -360 and 360." >&2
+        exit 1
+      fi
+      shift
+      ;;
     --help|-h)
       print_help
       exit 0
       ;;
     -*)
-      echo "Usage: ${SCRIPT_NAME} [--climit] [--nsafe] [--debug] [working_directory]" >&2
+      echo "Usage: ${SCRIPT_NAME} [--climit] [--nsafe] [--debug] [--rotate degrees] [working_directory]" >&2
       exit 1
       ;;
     *)
       if [ "$working_dir_set" = true ]; then
-        echo "Usage: ${SCRIPT_NAME} [--climit] [--nsafe] [--debug] [working_directory]" >&2
+        echo "Usage: ${SCRIPT_NAME} [--climit] [--nsafe] [--debug] [--rotate degrees] [working_directory]" >&2
         exit 1
       fi
       display_dir="$1"
@@ -927,6 +1173,10 @@ while true; do
   echo "Invalid choice. Please enter 1, 2, or 3."
 done
 CHOICE="$choice"
+if [[ "$choice" == 3 && -n "$rotate_override" ]]; then
+  echo "Error: --rotate applies only to Choices 1 and 2." >&2
+  exit 1
+fi
 
 if [ "$choice" -eq 1 ]; then
     echo "Select the source video files (use Tab or Shift+Tab to select multiple):"

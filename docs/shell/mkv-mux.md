@@ -10,6 +10,7 @@
 
 - Remux video files into MKV with `ffmpeg`
 - Remux video files into MKV with `mkvmerge`
+- Preserve supported video playback rotation by default; override it without re-encoding with `--rotate`
 - Boost one audio track and mux the boosted versions back into the file
 - Optionally apply a ceiling limiter during supported audio re-encode paths with `--climit`
 - Uses `fzf` for interactive file picking
@@ -106,6 +107,11 @@ zsh shell/mkv_mux.zsh --climit --nsafe /path/to/folder
       <td>Turns off safe mode so the script can overwrite the normal target path instead of always creating a new filename.</td>
     </tr>
     <tr>
+      <td><nobr><code>--rotate &lt;degrees&gt;</code></nobr></td>
+      <td>Option</td>
+      <td>Override the absolute playback rotation in Choices 1 and 2 without re-encoding video. Signed whole degrees from -360 to 360; 0 clears rotation.</td>
+    </tr>
+    <tr>
       <td><nobr><code>--help</code>, <code>-h</code></nobr></td>
       <td>Flag</td>
       <td>Prints the built-in help page and exits.</td>
@@ -123,6 +129,7 @@ zsh shell/mkv_mux.zsh --climit --nsafe /path/to/folder
 What it does:
 
 - Uses `ffmpeg` to put the selected file into an MKV container
+- Copies the first video stream, including supported display rotation, even when audio is re-encoded
 - Can keep the current audio as-is
 - Can optionally re-encode incompatible audio tracks to AAC
 - Uses the same cached AAC encoder selection used by option `3`.
@@ -170,6 +177,7 @@ What it does:
 
 - Uses `mkvmerge` instead of `ffmpeg`
 - Remuxes the selected file into MKV
+- Preserves existing Matroska projection data; converts supported display matrices from other containers to Matroska projection metadata
 - Does not use the ffmpeg audio-replace path from option `1`
 
 Good for:
@@ -225,6 +233,38 @@ Example input:
 That creates two boosted tracks, one at `2dB` and one at `3.5dB`.
 
 </details>
+
+## Video Rotation
+
+Choices **1 and 2** preserve the input video's playback orientation by default, including rotation stored in a MOV or MP4 display matrix. Detection uses the actual stream data reported by `ffprobe`, regardless of the filename extension. Choice 1 relies on FFmpeg's Matroska display-matrix support; Choice 2 uses the native Matroska projection metadata or sets the matching video track's projection roll when needed.
+
+| Argument | Effect |
+| --- | --- |
+| No rotation argument | Keep the source rotation. |
+| `--rotate 90` or `--rotate -270` | Set 90° counter-clockwise. |
+| `--rotate -90` or `--rotate 270` | Set 90° clockwise. |
+| `--rotate 180` or `--rotate -180` | Set 180°. |
+| `--rotate 0`, `--rotate 360` or `--rotate -360` | Clear the rotation. |
+
+Whole-degree fine adjustments are supported within the same range; playback support varies by player. Angles are absolute, not relative to the source angle. The override applies to the first video stream in Choice 1 and all video tracks in Choice 2. Each selected file is handled independently: there is no requirement for the files in the queue to have matching original rotations. Volume Boost (Choice 3) retains native Matroska rotation but does not accept the override. Safe mode and `--nsafe` use the same rotation handling.
+
+<details>
+<summary>Examples</summary>
+
+```zsh
+# Preserve rotation (choose 1 or 2)
+zsh shell/mkv_mux.zsh "/path/to/videos"
+
+# Set 90 degrees clockwise
+zsh shell/mkv_mux.zsh --rotate -90 "/path/to/videos"
+
+# Clear rotation with non-safe output naming
+zsh shell/mkv_mux.zsh --nsafe --rotate 0 "/path/to/videos"
+```
+
+</details>
+
+The video packets are copied, not encoded; optional AAC processing still affects audio only. Choices 1 and 2 verify detected display rotation and explicit overrides on the temporary output before publishing it. On Matroska inputs, Choice 1 also checks native projection properties that FFmpeg may not expose as display matrices; use Choice 2 if FFmpeg cannot retain them. Unsupported transformations or ambiguous rotated-track mappings are reported rather than guessing; explicit overrides are for ordinary flat video, not mirrored or spherical projections. A player must support Matroska playback rotation for the orientation to be visible. Tested with FFmpeg 8.0.1 and MKVToolNix 93.0; no additional tools are required.
 
 ## How `--climit` Works
 

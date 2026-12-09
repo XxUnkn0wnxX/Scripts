@@ -1327,6 +1327,10 @@ _mkvutil_mismatch_display_rules() {
     def mismatch_line:
       if .reason=="output-position-mismatch" then
         "Output ID \(.output_id): expected source ID \(.expected.original_id); actual source ID \(.actual.original_id // "missing")"
+      elif .reason=="rotation-mismatch" then
+        "Video ID \(.original_id): rotation expected \(if .expected.roll_set then "\(.expected.roll) degrees" else "not set (0 degrees)" end); actual \(if .actual.roll_set then "\(.actual.roll) degrees" else "not set (0 degrees)" end)."
+      elif .reason=="rotation-projection-mismatch" then
+        "Video ID \(.original_id): source projection is not flat like the reference; rotation was not changed."
       elif .actual==null then
         "Track ID \(.original_id): missing; expected \(.expected|track_description)."
       elif .expected==null then
@@ -1356,6 +1360,8 @@ mkvutil_format_final_report() {
     (.batches[] | "Configuration \(.id) (\(.state)\(if .state=="executed" or .state=="interrupted" then "" else "; requested, not run" end)):",
       "  Category: \(.category); Actions: \(.action_ids|join(","))",
       (if .category=="mux" then "  Optional Mux metadata: \(if .metadata_ids=="" then "none" else .metadata_ids end)" else empty end),
+      (.config as $config | ($config.rotation_output_map // {})|to_entries[] |
+        .value as $id | "  Rotation: output ID \(.key), source ID \($id), \($config.rotations[$id]) degrees"),
       "  Requested files: \(.sources|length); eligible: \(.eligible); attempted: \(.attempted); \(if $dry then "simulated" else "completed" end): \(.completed); elapsed: \(.elapsed_seconds|duration)",
       "  Outcomes: \(.outcomes | if length==0 then "none" else to_entries | sort_by(.key as $key | [(["done","failed","warning","partial","skipped","excluded","not_attempted","interrupted"] | index($key) // 8), $key]) | map((.key|outcome_label)+": "+(.value|tostring)) | join("; ") end)"),
     (.batches[] | select(.stop!=null) |
@@ -1880,12 +1886,48 @@ mkvutil_select_files() {
 _mkvutil_start_analysis_indicator() { _mkvutil_indicator_start Analysing; }
 _mkvutil_stop_analysis_indicator() { _mkvutil_indicator_stop; }
 
+# Analyze uses native Matroska projection properties instead of inferring
+# rotation from filenames or assuming a missing roll element means unknown.
+_mkvutil_analysis_projections() {
+  jq -ce '
+    [.tracks[] | select(.type=="video") |
+      {id:(.id|tostring),roll:(.properties.projection_pose_roll // 0),
+       roll_set:(.properties|has("projection_pose_roll")),
+       yaw:(.properties.projection_pose_yaw // 0),
+       pitch:(.properties.projection_pose_pitch // 0),
+       projection:(.properties.projection_type // 0),
+       private:(.properties.projection_private // "")}] |
+    if all(.[]; (.roll|type)=="number" and (.yaw|type)=="number" and
+      (.pitch|type)=="number" and (.projection|type)=="number" and
+      (.private|type)=="string") then . else error("invalid projection data") end
+  ' <<< "$1"
+}
+
+_mkvutil_analysis_projection_differences() {
+  printf '%s\n' "$1" "$2" | jq -sr '
+    .[0] as $expected | .[1] as $actual |
+    def close_angle($a;$b):
+      ($a-$b) as $difference |
+      (($a==0)==($b==0)) and (($difference - (($difference/360)|round)*360)|fabs) <= 0.00001;
+    $expected[] as $reference |
+    $actual[] | select(.id==$reference.id) | . as $observed |
+    (close_angle($reference.roll;$observed.roll)|not) as $roll_differs |
+    (($reference.projection != $observed.projection) or ($reference.private != $observed.private) or
+     (close_angle($reference.yaw;$observed.yaw)|not) or
+     (close_angle($reference.pitch;$observed.pitch)|not)) as $projection_differs |
+    select($roll_differs or $projection_differs) |
+    if $projection_differs then
+      "Video ID \(.id): projection differs; expected type \($reference.projection), yaw \($reference.yaw), pitch \($reference.pitch), roll \($reference.roll); observed type \($observed.projection), yaw \($observed.yaw), pitch \($observed.pitch), roll \($observed.roll); private data \(if $reference.private==$observed.private then "same" else "different" end)"
+    else "Video ID \(.id): rotation expected \(if $reference.roll_set then "\($reference.roll) degrees" else "not set (0 degrees)" end), observed \(if $observed.roll_set then "\($observed.roll) degrees" else "not set (0 degrees)" end)" end
+  '
+}
+
 # Reuse identification, listing and the same ID/type/codec signatures as Mux.
 mkvutil_analyze_files() {
   local file="" record="" raw="" ids="" signature="" listing="" reference="" expected="" result=0
-  local reference_label="" stop_code=0
+  local reference_label="" stop_code=0 projection="" expected_projection="" projection_rows="" rotation_listing="" layout_match=0
   local matching=0 analyzed=0
-  local -a mismatched=() failed=() missed=() mismatch_names=() error_names=() missed_names=()
+  local -a mismatched=() layout_mismatched=() failed=() missed=() mismatch_names=() error_names=() missed_names=() rotation_lines=()
   {
     _mkvutil_start_analysis_indicator || result=1
     for file in "${MKVUTIL_SELECTED_FILES[@]}"; do
@@ -1896,18 +1938,34 @@ mkvutil_analyze_files() {
       raw="$(jq -r '.source_json' 2>/dev/null <<< "$record")" || { failed+=("$file"); result=1; continue; }
       ids="$(jq -r '.model.tracks|map(.id|tostring)|join(",")' 2>/dev/null <<< "$record")" || { failed+=("$file"); result=1; continue; }
       signature="$(mkvutil_removal_signatures "$record" "$ids" 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
+      projection="$(_mkvutil_analysis_projections "$raw" 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
       if [[ -z "$reference" ]]; then
         # Buffer before accepting the reference, so a partial listing is never displayed.
         listing="$(display_track_info "$file" "$raw" 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
-        reference="$file"; expected="$signature"
+        rotation_listing="$(jq -r '.[] | "Video ID \(.id): rotation \(if .roll_set then "\(.roll) degrees" else "not set (0 degrees)" end); projection type \(.projection), yaw \(.yaw), pitch \(.pitch)"' <<< "$projection")" || { failed+=("$file"); result=1; continue; }
+        reference="$file"; expected="$signature"; expected_projection="$projection"
       fi
+      projection_rows="$(_mkvutil_analysis_projection_differences "$expected_projection" "$projection" 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
       analyzed=$((analyzed + 1))
+      layout_match=0
       if jq -en --argjson expected "$expected" --argjson actual "$signature" '
         def comparable: with_entries(if .value.type=="video" then .value |= del(.codec_id) else . end);
         ($expected|comparable)==($actual|comparable)' >/dev/null 2>/dev/null; then
+        layout_match=1
+      else
+        layout_mismatched+=("$file")
+      fi
+      if (( layout_match )) && [[ -z "$projection_rows" ]]; then
         matching=$((matching + 1))
       else
         mismatched+=("$file"); result=1
+      fi
+      if [[ -n "$projection_rows" ]]; then
+        rotation_lines+=("${file:t}")
+        local projection_row=""
+        while IFS= read -r projection_row; do
+          [[ -z "$projection_row" ]] || rotation_lines+=("  $projection_row")
+        done <<< "$projection_rows"
       fi
     done
   } always {
@@ -1920,6 +1978,7 @@ mkvutil_analyze_files() {
   if [[ -n "$reference" ]]; then
     print || result=1
     print -r -- "$listing" || result=1
+    [[ -z "$rotation_listing" ]] || print -r -- "$rotation_listing" || result=1
   fi
   mkvutil_ascii_box 'Final report' || result=1
   print -r -- 'Category: analysis; Main choice: 4'
@@ -1927,10 +1986,11 @@ mkvutil_analyze_files() {
   print -r -- "Reference file: ${reference:t}"
   [[ -n "$reference" ]] || { print -r -- 'No usable reference file.'; result=1; }
   print -r -- "Files analyzed: $analyzed; Matching: $matching; Mismatched: ${#mismatched}; Failed: ${#failed}; Not attempted: ${#missed}"
-  for file in "${mismatched[@]}"; do mismatch_names+=("${file:t}"); done
+  for file in "${layout_mismatched[@]}"; do mismatch_names+=("${file:t}"); done
   for file in "${failed[@]}"; do error_names+=("${file:t}"); done
   for file in "${missed[@]}"; do missed_names+=("${file:t}"); done
   (( ${#mismatch_names} == 0 )) || mkvutil_ascii_box 'Track ID/type/codec mismatch' "${mismatch_names[@]}" || result=1
+  (( ${#rotation_lines} == 0 )) || mkvutil_ascii_box 'Video rotation/projection mismatch' "${rotation_lines[@]}" || result=1
   (( ${#error_names} == 0 )) || mkvutil_ascii_box 'Errors' "${error_names[@]}" || result=1
   (( ${#missed_names} == 0 )) || mkvutil_ascii_box 'Not attempted' "${missed_names[@]}" || result=1
   (( ! MKVUTIL_INTERRUPTED )) || { print -r -- 'Analysis interrupted.'; result=1; }
@@ -2000,7 +2060,7 @@ mkvutil_inspect_sources() {
 mkvutil_category_menu() {
   case "$1" in
     edit) mkvutil_metadata_menu || return 1 ;;
-    mux) print -r -- $'1) Remove tracks\n2) Reorder tracks' ;;
+    mux) print -r -- $'1) Remove tracks\n2) Reorder tracks\n3) Rotate video tracks' ;;
     extract) print -r -- $'1) Extract attachments\n2) Extract selected tracks' ;;
     *) return 1 ;;
   esac
@@ -2011,10 +2071,24 @@ mkvutil_category_choices() {
   local domain=""
   case "$1" in
     edit) mkvutil_metadata_validate_registry || return 1; domain="${(j:,:)MKVUTIL_METADATA_IDS}" ;;
-    mux|extract) domain=1,2 ;;
+    mux) domain=1,2,3 ;;
+    extract) domain=1,2 ;;
     *) return 1 ;;
   esac
   mkvutil_expand_ids "$2" "$domain" || return 3
+}
+
+# Canonical signed whole-degree absolute playback angle, bounded before
+# arithmetic to avoid interpreting arbitrary input as shell arithmetic.
+_mkvutil_rotation_angle() {
+  local value="$1" magnitude="" angle=0
+  [[ "$value" =~ '^[+-]?[0-9]{1,3}$' ]] || return 1
+  magnitude="${value#[+-]}"
+  (( angle = 10#$magnitude, angle <= 360 )) || return 1
+  [[ "$value" != -* ]] || (( angle = -angle ))
+  (( angle <= 180 )) || (( angle -= 360 ))
+  (( angle >= -180 )) || (( angle += 360 ))
+  REPLY="$angle"
 }
 
 # Configure against the first original model. Every job validates targeted IDs
@@ -2046,7 +2120,9 @@ mkvutil_configure_category() {
   local raw="" rows="" source="" removal="" order="" metadata="" extract_ids="" expected="" settings="" signatures='{}' expected_codecs='{}'
   local -a order_ids=() removal_ids=()
   local item="" retained_csv="" projection="" track_view="" metadata_context="" metadata_preview="" metadata_targets="" preview_yellow="" order_input="" highlight_ids="" output_map='{}'
-  local item_position=0 track_actions=1
+  local item_position=0 track_actions=1 rotation_output_ids="" rotation_ids="" rotation_source="" rotation_angle=""
+  local rotation_json='{}' rotation_map='{}' rotation_reference='{}'
+  local -A rotation_settings=() rotation_bindings=()
   local metadata_mode=independent result=0 prep_result=0 signature_result=0 signature_diagnostics="" metadata_error=""
   MKVUTIL_CONFIG=""
   MKVUTIL_JOBS=()
@@ -2160,6 +2236,46 @@ mkvutil_configure_category() {
       metadata_context="$(_mkvutil_render_track_view "$track_view" "$MKVUTIL_TRACK_RED" "$preview_yellow" "$highlight_ids" json)" || return 1
       metadata_preview=$'--------------------------  Output track layout --------------------------\n'
       metadata_preview+="$(jq -r '.[].row' <<< "$metadata_context")" || return 1
+      if [[ ",$operations," == *,3,* ]]; then
+        # Track rows deliberately omit the full model; resolve video types by
+        # original ID, preserving the output IDs shown in the layout.
+        rotation_output_ids="$(jq -r --argjson types "$expected" '[.[]|select((.dropped|not) and $types[.source_id]=="video")|.display_id]|join(",")' <<< "$track_view")" || return 1
+        if [[ -z "$rotation_output_ids" ]]; then
+          print -u2 -r -- 'Cannot rotate: no retained video track.'
+          return 4
+        fi
+        print -r -- "$metadata_preview"
+        _mkvutil_read_track_ids 'Video output IDs to rotate: ' "$rotation_output_ids" || return $?
+        rotation_ids="$REPLY"
+        for item in "${(@s:,:)rotation_ids}"; do
+          rotation_source="$(jq -er --arg id "$item" '.[]|select(.display_id==$id and (.dropped|not))|.source_id' <<< "$track_view")" || return 1
+          local current_rotation=""
+          current_rotation="$(jq -er --arg id "$rotation_source" '
+            .tracks[]|select((.id|tostring)==$id and .type=="video")|
+            (.properties.projection_pose_roll // 0)|tostring' <<< "$raw")" || return 1
+          print -r -- "Current projection roll: output ID $item (source ID $rotation_source) = $current_rotation degrees"
+          while true; do
+            _mkvutil_read "Rotation for output ID $item (degrees, counter-clockwise): " || return 2
+            case "$REPLY" in e|E) return 4 ;; esac
+            if _mkvutil_rotation_angle "$REPLY"; then rotation_angle="$REPLY"; break; fi
+            print -u2 -r -- 'Invalid rotation. Enter signed whole degrees from -360 to 360.'
+          done
+          rotation_settings[$rotation_source]="$rotation_angle"
+          rotation_bindings[$item]="$rotation_source"
+          print -r -- "Rotation: output ID $item (source ID $rotation_source) = $rotation_angle degrees"
+        done
+        rotation_json="$(_mkvutil_json_map "${(@kv)rotation_settings}")" || return 1
+        rotation_map="$(_mkvutil_json_map "${(@kv)rotation_bindings}")" || return 1
+        rotation_reference="$(jq -ec --argjson rotations "$rotation_json" '
+          . as $source | reduce ($rotations|keys[]) as $id ({};
+            [$source.tracks[]|select((.id|tostring)==$id and .type=="video")] as $tracks |
+            if ($tracks|length)!=1 then error("missing rotation reference") else
+              $tracks[0].properties as $p |
+              .[$id]={roll:($p.projection_pose_roll // 0),roll_set:($p|has("projection_pose_roll")),
+                flat:(($p.projection_type // 0)==0 and ($p.projection_pose_yaw // 0)==0 and
+                      ($p.projection_pose_pitch // 0)==0 and ($p.projection_private // "")=="")}
+            end)' <<< "$raw")" || return 1
+      fi
       for item in "${order_ids[@]}"; do
         item_position="${MKVUTIL_RETAINED_IDS[(Ie)$item]}"
         (( item_position > 0 )) || return 1
@@ -2223,13 +2339,14 @@ mkvutil_configure_category() {
     --arg removal "$removal" --arg order "$order" --arg metadata "$metadata" --arg extract "$extract_ids" \
     --argjson order_ids "$(_mkvutil_json_array "${order_ids[@]}")" \
     --argjson expected_codecs "$expected_codecs" \
-    --argjson output_map "$output_map" --argjson settings "$settings" --argjson expected_types "$expected" --arg reference "$source" --argjson signatures "$signatures" \
+    --argjson output_map "$output_map" --argjson rotations "$rotation_json" --argjson rotation_map "$rotation_map" --argjson rotation_reference "$rotation_reference" --argjson settings "$settings" --argjson expected_types "$expected" --arg reference "$source" --argjson signatures "$signatures" \
     --argjson track_count "$(jq '.model.tracks|length' <<< "$reference")" --argjson bypass "$MKVUTIL_BYPASS_TRACK_COUNT" '
     {category:$category, operations:($operations|split(",")), removed_ids:($removal|split(",")|map(select(length>0))),
      order:$order, order_ids:$order_ids, metadata:$metadata, settings:$settings, expected_types:$expected_types,
      extract_ids:($extract|split(",")|map(select(length>0))), reference:$reference, removal_signatures:$signatures,
      reference_track_count:$track_count,bypass_track_count:($bypass==1),expected_codecs:$expected_codecs}
-     + (if $category=="mux" then {metadata_output_map:$output_map} else {} end)')" || return 1
+     + (if $category=="mux" then {metadata_output_map:$output_map} +
+       (if ($operations|split(",")|index("3")) then {rotations:$rotations,rotation_output_map:$rotation_map,rotation_reference:$rotation_reference} else {} end) else {} end)')" || return 1
   MKVUTIL_REMOVAL_SKIPS=()
 }
 
@@ -2281,7 +2398,7 @@ mkvutil_removal_mismatch() {
 _mkvutil_target_rules() {
   print -r -- 'def targeted_ids:
     (.removed_ids + .order_ids + .extract_ids +
-      [.settings|keys[]|split(":")[1]|select(.!="info")])|unique;'
+      [.settings|keys[]|split(":")[1]|select(.!="info")] + [(.rotations // {})|keys[]])|unique;'
 }
 
 mkvutil_target_mismatch() {
@@ -2310,7 +2427,7 @@ mkvutil_target_mismatch() {
       ($config.order_ids + [$actual_ids[] as $id |
         select(($config.removed_ids|index($id))==null and ($config.order_ids|index($id))==null) | $id]) as $final_ids |
       (reduce ($final_ids|to_entries[]) as $entry ({}; .[$entry.key|tostring]=$entry.value)) as $positions |
-      [($config.metadata_output_map // {} | to_entries[]) |
+      [($config.metadata_output_map // {} | to_entries[]), ($config.rotation_output_map // {} | to_entries[]) |
         .key as $output | .value as $source | $positions[$output] as $actual |
         select($actual!=$source) |
         {output_id:$output,original_id:$source,reason:"output-position-mismatch",
@@ -2331,7 +2448,28 @@ mkvutil_target_mismatch() {
           select(($config.expected_types|has($id))|not) |
           {original_id:$id,reason:"unexpected-id",expected:null,actual:{type:$track.type}}] end)
      else [] end) as $tree_reasons |
-    ($target_reasons + $tree_reasons + $output_reasons) as $reasons |
+    (if ($config|has("rotation_reference")) then
+      ($record.source_json|fromjson) as $native |
+      [$config.rotation_reference|to_entries[] |
+        .key as $id | .value as $before |
+        ([$native.tracks[]|select((.id|tostring)==$id and .type=="video")]|first) as $track |
+        if $track==null then empty else
+          ($track.properties // {}) as $props |
+          {roll:($props.projection_pose_roll // 0),roll_set:($props|has("projection_pose_roll"))} as $after |
+          if ($after.roll|type)!="number" or ($after.roll|isfinite|not) then error("invalid source rotation")
+          else ($after.roll-$before.roll) as $delta |
+            (($props.projection_type // 0)==0 and ($props.projection_pose_yaw // 0)==0 and
+             ($props.projection_pose_pitch // 0)==0 and ($props.projection_private // "")=="") as $flat |
+            if $before.flat and ($flat|not) then
+              {original_id:$id,expected:$before,actual:$after,reason:"rotation-projection-mismatch"}
+            elif (($after.roll==0)!=($before.roll==0)) or
+                 ((($delta-(($delta/360)|round)*360)|fabs)>0.00001) then
+              {original_id:$id,expected:$before,actual:$after,reason:"rotation-mismatch"}
+            else empty end
+          end
+        end]
+     else [] end) as $rotation_reasons |
+    ($target_reasons + $tree_reasons + $output_reasons + $rotation_reasons) as $reasons |
     if ($reasons|length)==0 then empty else
       {schema:1,kind:"track-mismatch",source:$record.source,identity:$record.identity,
        reference:($config.reference // $record.source),requested_ids:$ids,reasons:$reasons,
@@ -2412,8 +2550,27 @@ mkvutil_validate_config() {
     all(targeted_ids[]; . as $id | type=="string" and test("^[0-9]+$") and
       ($config.expected_types[$id] as $type | $type=="video" or $type=="audio" or $type=="subtitles")) and
     (if .category=="edit" then (.removed_ids|length)==0 and .order=="" and (.extract_ids|length)==0
-     elif .category=="mux" then (.extract_ids|length)==0 and all(.operations[]; .=="1" or .=="2")
+     elif .category=="mux" then (.extract_ids|length)==0 and all(.operations[]; .=="1" or .=="2" or .=="3")
      else (.removed_ids|length)==0 and .order=="" and (.settings|length)==0 and all(.operations[]; .=="1" or .=="2") end) and
+    (if .category=="mux" and (.operations|index("3"))!=null then
+      (.rotations|type)=="object" and (.rotations|length)>0 and
+      (.rotation_output_map|type)=="object" and
+      (.rotation_output_map|length)==(.rotations|length) and
+      (.rotation_reference|type)=="object" and
+      (.rotation_reference|keys|sort)==(.rotations|keys|sort) and
+      all(.rotation_reference[]; type=="object" and (keys|sort)==["flat","roll","roll_set"] and
+        (.roll|type)=="number" and (.roll|isfinite) and (.roll_set|type)=="boolean" and
+        (.flat|type)=="boolean" and (.roll_set or .roll==0)) and
+      all(.rotations|to_entries[]; (.key|canonical_id) and
+        ($config.expected_types[.key]=="video") and
+        (.key as $id|($config.removed_ids|index($id))==null) and
+        (.value|type)=="string" and (.value|test("^(0|-?[1-9][0-9]{0,2})$")) and
+        ((.value|tonumber)>=-180 and (.value|tonumber)<=180)) and
+      all(.rotation_output_map|to_entries[]; (.key|canonical_id) and (.value|canonical_id) and
+        (.key as $output|($config|output_positions|index($output))!=null)) and
+      ([.rotation_output_map[]]|unique|length)==(.rotation_output_map|length) and
+      ([.rotation_output_map[]]|sort)==(.rotations|keys|sort)
+     else (has("rotations")|not) and (has("rotation_output_map")|not) and (has("rotation_reference")|not) end) and
     (if has("metadata_output_map") then
       .category=="mux" and (.metadata_output_map|type)=="object" and
       (.removed_ids|unique_ids) and (.order_ids|unique_ids) and
@@ -2449,10 +2606,28 @@ mkvutil_validate_config() {
   ' <<< "$1" > /dev/null
 }
 
+# Overrides describe a flat absolute playback angle. Refuse an override of a
+# spherical or mirrored projection instead of silently changing its geometry.
+_mkvutil_rotation_source_supported() {
+  local raw="$1" config="$2"
+  jq -e --argjson config "$config" '
+    . as $document | ($config.rotations // {}) as $rotations |
+    all($rotations|keys[]; . as $id |
+      [$document.tracks[]|select((.id|tostring)==$id and .type=="video")] as $matches |
+      ($matches|length)==1 and
+      ($matches[0].properties as $p |
+        ($p.projection_type // 0)==0 and ($p.projection_pose_yaw // 0)==0 and
+        ($p.projection_pose_pitch // 0)==0 and ($p.projection_private // "")==""))
+  ' <<< "$raw" >/dev/null || {
+    print -u2 -r -- 'Cannot override rotation on an unsupported video projection.'
+    return 1
+  }
+}
+
 # Pure per-file job builder, apart from a read-only identity recheck. Configuration
 # and both argv arrays are embedded in the returned record, never shared by jobs.
 mkvutil_plan_job() {
-  local record="$1" config="$2" file="" identity="" raw="" rows="" category="" removal="" order=""
+  local record="$1" config="$2" file="" identity="" raw="" rows="" category="" removal="" order="" rotation_action=0
   local args="" input_ids="" retained="" selectors="" types="" flags="" codec_map='{}' overrides="" registry="" choices="" mismatch="" aliases="" result=0
   _mkvutil_clear_plan_layout
   mkvutil_metadata_reset
@@ -2475,6 +2650,7 @@ mkvutil_plan_job() {
     fi
   done
   category="$(jq -r '.category' <<< "$config")" || return 1
+  if [[ "$category" == mux ]] && jq -e '.operations|index("3")!=null' <<< "$config" >/dev/null; then rotation_action=1; fi
   if _mkvutil_title_only_config "$config"; then
     # The ordinary job shape is retained, with no track model or selectors.
     MKVUTIL_OUTPUT_EXTENSION="${file:e}"
@@ -2482,6 +2658,9 @@ mkvutil_plan_job() {
   else
     [[ "$(jq -r '.inspection_scope // "tracks"' <<< "$record")" != container ]] || return 1
     raw="$(jq -r '.source_json' <<< "$record")" || return 1
+    if (( rotation_action )); then
+      _mkvutil_rotation_source_supported "$raw" "$config" || return 1
+    fi
     rows="$(collect_tracks_for_remux "$file" "$raw")" || return 1
     removal="$(jq -r '.removed_ids|join(",")' <<< "$config")" || return 1
     order="$(jq -r '.order' <<< "$config")" || return 1
@@ -2493,6 +2672,14 @@ mkvutil_plan_job() {
     mux)
       mkvutil_metadata_snapshot_flags "$raw" || return 1
       mkvutil_build_merge_metadata_args || return 1
+      if (( rotation_action )); then
+        local rotation_tid="" rotation_value="" rotation_rows=""
+        rotation_rows="$(jq -er '.rotations|to_entries[]|[.key,.value]|@tsv' <<< "$config")" || return 1
+        while IFS=$'\t' read -r rotation_tid rotation_value; do
+          [[ -n "$rotation_tid" && -n "$rotation_value" ]] || return 1
+          MKVUTIL_MERGE_METADATA_ARGS+=(--projection-pose-roll "$rotation_tid:$rotation_value")
+        done <<< "$rotation_rows"
+      fi
       args="$(_mkvutil_json_array "${MKVUTIL_MERGE_METADATA_ARGS[@]}")" || return 1
       ;;
     extract)
@@ -2869,6 +3056,8 @@ mkvutil_preview_jobs() {
       "Source: \(.source)", "Category: \(.config.category)", "Destination: \(.destination)",
       "Title: \(.preview.title // "")",
       (.config.removed_ids[] | "Original ID \(.): removed"),
+      (.config as $config | ($config.rotation_output_map // {})|to_entries[] |
+        .value as $id | "Rotation: output ID \(.key), original ID \($id), \($config.rotations[$id]) degrees"),
       (.requested_metadata[] | "Metadata: \(.label) — \(.original_id) \(.property)=\(.value|tojson)"),
       (.preview.tracks[] | "Original ID \(.original_id) => final position \(.final_position): \(.type) [\(.codec)] name=\(.name|tojson) language=\(.language|tojson) default=\(.default) forced=\(.forced)"),
       (.outputs[] | select(type=="object") | "Extract \(.kind) \(.id): \(.path)",
@@ -2900,6 +3089,7 @@ _mkvutil_execution_skip() {
     elif .kind=="removal-mismatch" then "Removal track requirements do not match; file was not processed"
     elif .kind=="track-mismatch" then
       if any(.reasons[]; .reason=="output-position-mismatch") then "Output track positions do not match the configured layout; file was not processed"
+      elif any(.reasons[]; .reason=="rotation-mismatch" or .reason=="rotation-projection-mismatch") then "Selected video rotation or projection differs from reference; file was not processed"
       else "Selected track IDs or the original track tree do not match; file was not processed" end
     else error("invalid skip receipt kind") end' <<< "$receipt")" || return 1
   _mkvutil_jq_records '.[0]+{skip_receipt:.[1],artifacts:[],planned_outputs:[],publications:[]}' \
@@ -2951,6 +3141,14 @@ _mkvutil_preflight_job() {
     mkvutil_metadata_reset
     _mkvutil_clear_plan_layout
     return 1
+  fi
+  if jq -e '.category=="mux" and (.operations|index("3")!=null)' <<< "$config" >/dev/null; then
+    local rotation_raw=""
+    rotation_raw="$(jq -er '.source_json|select(type=="string")' <<< "$fresh")" &&
+      _mkvutil_rotation_source_supported "$rotation_raw" "$config" || {
+        MKVUTIL_RESULT_JSON="$(_mkvutil_execution_failure "$job" 'Unsupported video projection before rotation override')"
+        return 1
+      }
   fi
   REPLY="$fresh"
 }
@@ -3625,7 +3823,7 @@ _mkvutil_execution_engine() {
   python_bin="${VENV_PATH}/bin/python3"
   [[ -x "$python_bin" ]] || python_bin="$(command -v python3)"
   program="$(_mkvutil_execution_support)"$'\n'"$(_mkvutil_staging_support)"$'\n'"$(cat <<'PYCODE'
-import copy, json, os, re, signal, stat, subprocess, sys, tempfile, time, xml.etree.ElementTree as ET
+import copy, json, math, os, re, signal, stat, subprocess, sys, tempfile, time, xml.etree.ElementTree as ET
 from pathlib import Path
 
 job, fresh, registry, language_aliases = [json.loads(value) for value in sys.stdin.buffer.read().decode().split("\0")[:-1]]
@@ -3827,6 +4025,24 @@ def oracle(actual, actual_tags):
     for position, (tid, expected, observed) in enumerate(zip(retained, ordered, output)):
         if not track_type_matches(expected, observed):
             raise ValidationFailure(f"Track {tid} at output position {position+1}: type/codec differs")
+        if expected["type"] == "video":
+            before = expected.get("properties", {})
+            after = observed.get("properties", {})
+            for field, default in (("projection_type", 0), ("projection_private", ""),
+                                   ("projection_pose_yaw", 0), ("projection_pose_pitch", 0),
+                                   ("projection_pose_roll", 0)):
+                prior = before.get(field, default)
+                current = after.get(field, default)
+                if field == "projection_pose_roll" and action == "mux" and tid in config.get("rotations", {}):
+                    prior = int(config["rotations"][tid])
+                if field in ("projection_pose_yaw", "projection_pose_pitch", "projection_pose_roll"):
+                    if (type(prior) not in (int, float) or type(current) not in (int, float)
+                            or not math.isfinite(prior) or not math.isfinite(current)
+                            or (current == 0) != (prior == 0)
+                            or abs((current - prior + 180) % 360 - 180) > 0.00001):
+                        raise ValidationFailure(f"Track {tid}: {field} differs")
+                elif prior != current:
+                    raise ValidationFailure(f"Track {tid}: {field} differs")
         for item, value in track_settings(tid):
             ok = property_matches(item, value, observed.get("properties", {}))
             applied[item["choice"] + ":" + tid] = ok
@@ -4589,6 +4805,7 @@ mkvutil_action_heading() {
       title=Mux
       [[ ",$operations," != *,1,* ]] || labels+=(remove)
       [[ ",$operations," != *,2,* ]] || labels+=(reorder)
+      [[ ",$operations," != *,3,* ]] || labels+=(rotate)
       [[ -z "$metadata" ]] || suffix="; metadata $metadata" ;;
     extract)
       title=Extract
@@ -4765,10 +4982,11 @@ mkvutil_execute_queue() {
 print_help() {
   print -r -- "Usage: ${SCRIPT_NAME} [--dry-run] [--bypass] [working_directory]"
   print -r -- "       ${SCRIPT_NAME} --help"
-  print -r -- $'\n  1) Matroska Edit     Flags, language, names and title\n  2) Matroska Mux      Remove/reorder with optional metadata\n  3) Matroska Extract  Attachments and tracks\n  4) Matroska Analyze  List tracks and compare layouts'
+  print -r -- $'\n  1) Matroska Edit     Flags, language, names and title\n  2) Matroska Mux      Remove/reorder/rotate with optional metadata\n  3) Matroska Extract  Attachments and tracks\n  4) Matroska Analyze  Compare track layouts and video rotation'
   print -r -- $'\nChoose one action or a batch (1,2 or 1-3); select one or more files.\nFiles: .mkv .mka .mks .mk3d. Default: current directory.'
   print -r -- '--bypass  Skip removal count guard.'
   print -r -- '--dry-run Simulate; no writes.'
+  print -r -- $'\nMux Action 3 (Rotate video tracks): select retained video output IDs.\nSet an absolute signed whole-degree angle (-360 to 360). Positive is\ncounter-clockwise: 0 or +/-360 clears rotation; 90 = counter-clockwise;\n-90 or 270 = clockwise; +/-180 = upside down; -270 = 90. Whole-degree\nfine adjustments are accepted; playback support depends on the player.\nOnly Rotate requires the selected video\'s original angle to match the\nreference. Unset and 0 are equivalent. No video encoding.'
 }
 
 # The final required input commits the configuration. Complete the whole

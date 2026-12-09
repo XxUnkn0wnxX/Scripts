@@ -956,6 +956,8 @@ eq "$(mkvutil_category_choices edit 3)" 3 'single Edit choice'
 eq "$(mkvutil_category_choices edit '1-4,2')" '1,2,3,4' 'mixed range/comma Edit choices deduplicate'
 eq "$(mkvutil_category_choices edit '1,3,4-6')" '1,3,4,5,6' 'mixed Edit choices include registered ID 6'
 eq "$(mkvutil_category_choices mux '1,2')" '1,2' 'combined Mux choices'
+eq "$(mkvutil_category_choices mux '3')" '3' 'rotate Mux choice'
+eq "$(mkvutil_category_choices mux '1-3')" '1,2,3' 'all Mux choices'
 eq "$(mkvutil_category_choices extract '1,2')" '1,2' 'combined Extract choices'
 for invalid in 0 w 99 '1,,2' '2-1' '1-7'; do
   code=0; captured="$(mkvutil_category_choices edit "$invalid")" || code=$?
@@ -963,7 +965,10 @@ for invalid in 0 w 99 '1,,2' '2-1' '1-7'; do
   eq "$captured" '' "no partial Edit choice: $invalid"
 done
 for category in mux extract; do
-  for invalid in 0 3 99 '1,,2' '2-1' '1-3'; do
+  invalid_values=(0 99 '1,,2' '2-1')
+  if [[ "$category" == mux ]]; then invalid_values+=(4 '1-4')
+  else invalid_values+=(3 '1-3'); fi
+  for invalid in "${invalid_values[@]}"; do
     code=0; captured="$(mkvutil_category_choices "$category" "$invalid")" || code=$?
     eq "$code" 3 "invalid $category choice rejected: $invalid"
     eq "$captured" '' "no partial $category choice: $invalid"
@@ -1132,7 +1137,8 @@ def test_mkv_utils_category_planning_formats_types_and_scan_domain(env: dict[str
     (env["workdir"] / "Directory with spaces").mkdir()
     result = _run_planning_contract(env, r'''
 eq "$(mkvutil_category_choices edit '1-3,2,5')" '1,2,3,5' 'submenu range/dedup'
-reject mkvutil_category_choices mux '3'
+eq "$(mkvutil_category_choices mux '3')" '3' 'rotate Mux choice'
+reject mkvutil_category_choices mux '4'
 reject mkvutil_category_choices extract '1,,2'
 eq "$(mkvutil_resolve_directory)" "$PWD" 'default directory'
 eq "$(mkvutil_resolve_directory '../workdir')" "$PWD" 'relative parent directory'
@@ -2703,11 +2709,14 @@ done
 # so remove tracks here to isolate permitted attachment-overwrite collisions.
 for ((i=1;i<=${#jobs};i++));do jobs[$i]="$(jq -c '.outputs|=map(select(.kind=="attachment"))' <<< "${jobs[$i]}")";done
 mkvutil_check_destinations "${jobs[@]}"
-# Protected companions are reserved even when correction output is optional.
+# Existing regular sidecars can be replaced, but symlink companions must be refused.
 record="$(mkvutil_capture_source "$PWD/Format.mkv")"
 job="$(mkvutil_plan_job "$record" "$config")"
 optional="$(jq -r '.outputs[]|.artifacts[]|select(.role=="wavpack_correction")|.path' <<< "$job")"
 print -r -- existing > "$optional"
+mkvutil_check_destinations "$job"
+rm -- "$optional"
+ln -s "$PWD/Format.mkv" "$optional"
 reject mkvutil_check_destinations "$job"
 # Attachment-vs-track aliases cannot use the attachment overwrite exception.
 conflict="$(jq --arg path "$PWD/Attachments/Font.ttf" '.outputs=[.outputs[0],.outputs[5]]|.outputs[1].artifacts[1].path=$path' <<< "$job")"
@@ -2798,6 +2807,7 @@ if fault in ("shutdown_probe_transient", "shutdown_probe_denied"):
         if signum == 0 and getattr(sys.modules["__main__"], "cleaning_up", False):
             if fault == "shutdown_probe_denied" or denied_probes == 0:
                 denied_probes += 1
+                Path(os.environ["TEST_FAKE_STATE_DIR"], "shutdown-probe-denied").touch()
                 raise PermissionError("injected shutdown confirmation denial")
         return original_killpg(pid, signum)
     os.killpg = permission_probe
@@ -3141,16 +3151,16 @@ def test_mkv_utils_extract_validation_and_protected_companions(env):
     manifest["sources"][source]["attachments"][0]["size"]=99
     result=_run_extract_contract(env,r'''
 job="$(mkvutil_plan_job "$(mkvutil_capture_source "$PWD/First source.mkv")" "$config")"
-# Protected companion collisions fail before either grouped command.
+# Unsafe companion symlinks fail before either grouped command.
 index="$(jq -r '.outputs[]|.artifacts[]|select(.role=="vobsub_index")|.path' <<< "$job")"
-print -r -- existing > "$index"
+ln -s "$PWD/First source.mkv" "$index"
 reject mkvutil_execute_extract_job "$job"
 eq "$(jq -r '.phase' <<< "$MKVUTIL_RESULT_JSON")" preflight 'companion collision preflight'
 print -r -- "PROTECTED $index"
 ''',manifest)
     assert not _command_argv(env,"mkvextract")
     index=Path(next(line[10:] for line in result.stdout.splitlines() if line.startswith("PROTECTED ")))
-    assert index.read_text()=="existing\n" and Path(source).read_bytes()==b"payload"
+    assert index.is_symlink() and index.resolve()==Path(source) and Path(source).read_bytes()==b"payload"
     # A new source name avoids protected outputs; successful native staging
     # still cannot publish an attachment that fails the known-size oracle.
     second=_mkv_file(env,"Size mismatch.mka")
@@ -3348,7 +3358,7 @@ mkvutil_prepare_skipped_subset
 eq "${#MKVUTIL_SOURCES}" 1 'only unresolved subset refreshed'
 mkvutil_batch_request mux 2
 code=0
-mkvutil_configure_category mux 2 <<< $'0,1\n3,4' || code=$?
+mkvutil_configure_category mux 2 <<< $'0,12\n3,4' || code=$?
 eq "$code" 2 'configuration EOF'
 reject mkvutil_finish 2
 print -r -- "SUMMARY $(mkvutil_final_summary)"
@@ -3493,7 +3503,8 @@ print -r -- "SUMMARY $(mkvutil_final_summary)"
     state = "replaced_complete" if done else "not_modified_by_job"
     assert first["attempts"][0]["result"]["actual_state"] == state
     assert "actual state" not in result.stdout and "Phase:" not in result.stdout
-    assert state not in result.stdout
+    human_output = "\n".join(line for line in result.stdout.splitlines() if not line.startswith("SUMMARY "))
+    assert state not in human_output
     if stop_on_failure:
         assert summary["batches"][0]["stop"]["not_started_sources"] == [str(env["workdir"] / name) for name in (["pending.mkv"] if done else ["first.mkv", "pending.mkv"])]
 
@@ -3848,14 +3859,14 @@ def test_mkv_utils_category_extract_run_grouped_entrypoint(env: dict[str, Path])
 def test_mkv_utils_automatic_start_checks_later_file_before_any_write(env):
     first, second = _mkv_file(env, "First.mkv"), _mkv_file(env, "Second.mkv")
     collision = env["workdir"] / "Second - Track [1].aac"
-    collision.write_bytes(b"existing output")
+    collision.symlink_to(second)
     result = _run_mkv_utils(
         env, fzf_responses=[[str(first), str(second)]], input_data="3\n2\n1\nN\n",
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert result.stdout.count("Final report") == 1
     assert first.read_bytes() == second.read_bytes() == b"payload"
-    assert collision.read_bytes() == b"existing output"
+    assert collision.is_symlink() and collision.resolve() == second
     assert not (env["workdir"] / "First - Track [1].aac").exists()
     assert not _command_argv(env, "mkvextract") and not _command_argv(env, "mkvpropedit")
     assert all(call[:1] == ["-J"] for call in _command_argv(env, "mkvmerge"))
@@ -3893,6 +3904,10 @@ def test_mkv_utils_help_shows_menu(env: dict[str, Path]):
     assert "1) Matroska Edit" in result.stdout
     assert "2) Matroska Mux" in result.stdout
     assert "3) Matroska Extract" in result.stdout
+    assert "Compare track layouts and video rotation" in result.stdout
+    assert "Mux Action 3 (Rotate video tracks)" in result.stdout
+    assert "-360 to 360" in result.stdout and "-90 or 270" in result.stdout
+    assert "fine adjustments" in result.stdout
 
 
 def test_mkv_utils_invalid_argument_rejects(env: dict[str, Path]):
@@ -4090,7 +4105,7 @@ eq "$(jq -r '.destination' <<< "$quoted_diagnostic")" 'Output "quoted".mka' 'ren
 receipt="$(jq -cn --arg source "$source" --arg reference "$reference" '{source:$source,reference:$reference,reasons:[{original_id:"12",reason:"codec-mismatch",expected:{type:"subtitles",codec_id:"S_TEXT/ASS"},actual:{type:"subtitles",codec_id:"S_TEXT/UTF8"}}]}')"
 skips="$(mkvutil_report_removal_skips "$receipt")"
 [[ "$skips" == *'Skipped removal mismatch: Source file.mkv'* && "$skips" == *'Reference: Reference file.mkv'* ]] || fail 'skip report did not shorten paths'
-[[ "$skips" == *'codec_id":"S_TEXT/ASS"'* && "$skips" == *'codec_id":"S_TEXT/UTF8"'* ]] || fail 'skip report changed codec metadata'
+[[ "$skips" == *'expected ASS subtitles; found SRT subtitles'* ]] || fail 'skip report changed codec descriptions'
 collision="$(jq -cn --arg source "$PWD/Source file.mkv" --arg protected "$PWD/Reference file.mkv" '{source:$source,config:{category:"mux"},outputs:[$protected]}')"
 diagnostic="$(mkvutil_check_destinations "$collision" 2>&1)" && fail 'accepted existing protected output'
 [[ "$diagnostic" == *'Destination already exists or is unsafe: Reference file.mkv'* ]] || fail 'preflight diagnostic did not shorten destination'
@@ -4100,7 +4115,7 @@ eq "$(jq -r '.files[0].source' <<< "$summary")" "$source" 'raw summary path rema
 report="$(mkvutil_format_final_report "$summary")"
 [[ "$report" == *'| Source file.mkv => Output file.mka'* && "$report" == *'reference Reference file.mkv'* ]] || fail 'final report did not shorten source, destination and mismatch reference'
 [[ "$report" == *'Files not started due to stop: 1'* && "$report" == *'    Source file.mkv'* && "$report" == *'Staged: staged file.mka'* ]] || fail 'final report did not shorten missed/staging names'
-[[ "$report" == *'Source unavailable: Source file.mkv'* && "$report" == *'S_TEXT/ASS'* ]] || fail 'final report changed reason or literal codec'
+[[ "$report" == *'Source unavailable: Source file.mkv'* && "$report" == *'expected ASS subtitles; found SRT subtitles'* ]] || fail 'final report changed reason or codec description'
 [[ "$report" != *"$PWD/"* ]] || fail 'final report printed a full path'
 print -r -- 'display projection contracts passed'
 ''', {
@@ -4154,7 +4169,7 @@ eq "$summary" "$raw_summary" 'formatter leaves raw summary unchanged'
 [[ "$report" == *"Staged: track.partial.srt"* && "$report" == *"Retained staging directory: .mkvutil-stage"* ]] || fail 'recovery paths are missing'
 [[ "$report" == *"Skip history: unresolved; configurations 1; reference Reference file.mkv"* ]] || fail 'skip history is missing'
 [[ "$report" == *"| Skipped"* && "$report" == *"| Skipped file.mkv"* ]] || fail 'skip details are not inside their outcome box'
-[[ "$report" == *"Track count mismatch: expected 5; actual 4"* && "$report" == *"codec-mismatch"* ]] || fail 'skip receipt details are missing'
+[[ "$report" == *"Track count mismatch: expected 5; actual 4"* && "$report" == *"expected ASS subtitles; found SRT subtitles"* ]] || fail 'skip receipt details are missing'
 [[ "$report" != *"Phase:"* && "$report" != *"phase="* && "$report" != *"actual state"* ]] || fail 'internal phase/state labels leaked'
 [[ "$report" != *"replaced_complete"* && "$report" != *"published_complete"* && "$report" != *"sidecars_published"* && "$report" != *"publication_uncertain"* ]] || fail 'internal state enum leaked'
 [[ "$report" != *"Stage mux: complete"* && "$report" != *"code=0"* ]] || fail 'completed stage detail was not suppressed'
@@ -4372,7 +4387,7 @@ eq "$code" 3 'all skipped planning exits without a runnable job'
 eq "${#MKVUTIL_JOBS}" 0 'all skipped queue has no writes'
 reject mkvutil_ledger_status
 report="$(mkvutil_format_final_report "$(mkvutil_final_summary)")"
-[[ "$report" == *'Skipped: 2'* && "$report" == *'missing-id'* && "$report" == *'type-mismatch'* ]] || fail 'final mismatch diagnostics missing'
+[[ "$report" == *'Skipped: 2'* && "$report" == *'missing; expected audio'* && "$report" == *'expected audio; found subtitles'* ]] || fail 'final mismatch diagnostics missing'
 print -r -- 'target queue contracts passed'
 ''', {str(good): model, str(missing): _source_json([(0, "video", "V_MPEG4/ISO/AVC", True)]),
       str(wrong): _source_json([(0, "video", "V_MPEG4/ISO/AVC", True), (1, "subtitles", "S_TEXT/ASS", False)])})
@@ -4401,7 +4416,9 @@ engine_calls=0
 _mkvutil_execution_engine() { (( ++engine_calls )); fail 'native engine reached'; }
 _mkvutil_extract_engine() { (( ++engine_calls )); fail 'extract engine reached'; }
 _mkvutil_capture_execution_source() { REPLY="$fresh_record"; }
-for variant in missing wrongtype; do
+variants=(missing wrongtype)
+[[ "$TEST_GUARD_CATEGORY" != extract ]] || variants=(missing)
+for variant in "${variants[@]}"; do
   if [[ "$variant" == missing ]]; then fresh_record="$(jq '.model.tracks|=map(select(.id!=1))' <<< "$record")"
   else fresh_record="$(jq '.model.tracks[1].type="subtitles"' <<< "$record")"; fi
   reject "$executor" "$job"
@@ -4409,6 +4426,12 @@ for variant in missing wrongtype; do
     .phase=="preflight" and .actual_state=="not_modified_by_job" and .artifacts==[] and .planned_outputs==[] and
     (.reason|startswith("Selected track IDs"))' <<< "$MKVUTIL_RESULT_JSON" >/dev/null || fail "wrong target result: $MKVUTIL_RESULT_JSON"
 done
+if [[ "$TEST_GUARD_CATEGORY" == extract ]]; then
+  fresh_record="$(jq '.model.tracks[1].type="subtitles"' <<< "$record")"
+  _mkvutil_preflight_job "$job"
+  eq "$REPLY" "$fresh_record" 'Extract permits changed type for an existing ID'
+  eq "$engine_calls" 0 'read-only preflight did not reach native engine'
+fi
 fresh_record="$(jq '.model.tracks[1].properties.codec_id="A_OPUS"' <<< "$record")"
 _mkvutil_preflight_job "$job"
 # A replacement before the queued job starts has a fresh, valid identity.
@@ -5218,7 +5241,7 @@ def test_mkv_utils_navigation_ctrl_c_blocked_input_entrypoint(env):
     assert process.returncode == 1, output + (seen + stderr).decode(errors="replace")
     assert output.count("1) Matroska Edit") == 1 and output.count("Final report") == 1
     assert "Not attempted: 1" in output and "Cancelled; no media changes." not in output
-    assert len(_command_argv(env, "fzf")) == 1 and len(_command_argv(env, "mkvmerge")) == 1
+    assert len(_command_argv(env, "fzf")) == 1 and not _command_argv(env, "mkvmerge")
     assert not _command_argv(env, "mkvpropedit") and not _command_argv(env, "mkvextract")
     assert source.read_text() == "payload"
 
@@ -5574,7 +5597,7 @@ def test_mkv_utils_main_menu_line_input_terminal(env, exit_key):
         if exit_key in (b"title-ctrl-c", b"track-id-ctrl-c"):
             scopes = 1
             assert len(_command_argv(env, "fzf")) == scopes
-            assert len(_command_argv(env, "mkvmerge")) == 2 * scopes
+            assert len(_command_argv(env, "mkvmerge")) == (0 if exit_key == b"title-ctrl-c" else 2 * scopes)
             assert all(call[0] == "-J" for call in _command_argv(env, "mkvmerge"))
         elif exit_key == b"e":
             assert len(_command_argv(env, "fzf")) == 2
@@ -6793,7 +6816,8 @@ esac
         if category == "extract":
             assert (first.parent / "Attachments" / "Font.ttf").read_bytes() == b"font"
             if stop == "unconfirmed-int":
-                assert "Cleanup failed: Owned native process group shutdown could not be confirmed" in text
+                assert (env["fake_state"] / "shutdown-probe-denied").exists()
+                assert "Cleanup failed: Source or native shutdown is not safe for temporary cleanup" in text
                 retained = list(first.parent.glob(".mkvutil-extract-*/tracks-*"))
                 assert len(retained) == 1 and retained[0].read_bytes() == b"unfinished track"
                 assert "Discarded unfinished track:" not in text
@@ -6802,7 +6826,9 @@ esac
                 assert not list(first.parent.glob(".mkvutil-extract-*/tracks-*"))
             assert not list(first.parent.glob("*.ass"))
         if category == "attachments":
-            assert list(first.parent.glob("Attachments/.mkvutil-extract-*/attachments-*"))
+            assert "No extracted outputs were saved." in text
+            assert not list(first.parent.glob("Attachments/.mkvutil-extract-*/attachments-*"))
+            assert not (first.parent / "Attachments" / "Font.ttf").exists()
         calls = _command_argv(env, tool)
         modifying = [args for args in calls if "-o" in args] if tool == "mkvmerge" else [args for args in calls if len(args) > 1 and args[1] != "tags"]
         expected_modifying = 2 if stop == "native-output" else {"analysis": 0, "extract": 2}.get(category, 1)
@@ -6834,7 +6860,7 @@ def test_mkv_utils_working_indicator_during_delayed_inspection(env):
     manifest = env["workdir"].parent / "held-inspection.json"
     original = _integration_model()
     edited = json.loads(json.dumps(original))
-    edited['container']['properties']['title'] = 'Held inspection title'
+    edited['tracks'][1]['properties']['track_name'] = 'Held inspection name'
     manifest.write_text(json.dumps({"sources": {str(source): original}, "post_edit": {str(source): edited}}))
     marker, release = env["fake_state"] / "inspection-held", env["fake_state"] / "inspection-release"
     executable = env["fake_bin"] / "mkvmerge"
@@ -6890,7 +6916,7 @@ def test_mkv_utils_working_indicator_during_delayed_inspection(env):
 
     try:
         answer(b"Category: ", b"1\n")
-        answer(b"Actions: ", b"5\n")
+        answer(b"Actions: ", b"4\n")
         while not marker.exists() and time.monotonic() < deadline:
             receive()
             assert process.poll() is None, output.decode(errors="replace")
@@ -6904,9 +6930,10 @@ def test_mkv_utils_working_indicator_during_delayed_inspection(env):
         working_start = text.index("Working")
         assert text.rfind("\x1b[?25l", 0, working_start) > text.rfind("\x1b[?25h", 0, working_start)
         assert "\x1b[?25h" not in text[working_start:]
-        assert "Track configuration" not in text and "Title [clear]:" not in text
+        assert "Track configuration" not in text and "Track IDs:" not in text
         release.write_text("release", encoding="utf-8")
-        answer(b"Title [clear]: ", b"Held inspection title\n")
+        answer(b"Track IDs: ", b"1\n")
+        answer(b"Track name:", b"Held inspection name\n")
         while process.poll() is None and time.monotonic() < deadline:
             receive()
         assert process.poll() == 0, output.decode(errors="replace")
@@ -6919,7 +6946,7 @@ def test_mkv_utils_working_indicator_during_delayed_inspection(env):
         assert text.rfind("\x1b[?25h") > text.rfind("\x1b[?25l")
         assert "Processing: Held inspection.mkv" in text
         assert "Final report" in text and "Held inspection.mkv" in text
-        assert not _indicator_frames(text[text.index("Track configuration"):text.index("Title [clear]:")], "Working")
+        assert not _indicator_frames(text[text.index("Track configuration"):text.index("Track IDs:")], "Working")
         assert source.read_bytes() == b"edited-data\n"
         assert len(_command_argv(env, "mkvpropedit")) == 1
         assert all(call[1] == "tags" for call in _command_argv(env, "mkvextract"))
@@ -7109,3 +7136,405 @@ print -r -- ANALYSIS_DONE
             process.wait(timeout=3)
         os.close(master)
         os.close(terminal)
+
+
+def test_mkv_utils_rotation_combines_remove_reorder_and_metadata(env):
+    source = _mkv_file(env, "rotation combined.mkv")
+    original = _integration_model()
+    original["tracks"][0]["properties"]["projection_pose_roll"] = -90.0
+    actual = _integration_output(original, [0, 2, 3])
+    actual["tracks"][0]["properties"]["projection_pose_roll"] = 90.0
+    actual["container"]["properties"]["title"] = "Rotated"
+    extra = _integration_manifest(env, {source: original}, stage={str(source): actual})
+    result = _run_mkv_utils(
+        env, fzf_responses=[[str(source)]],
+        input_data="2\n1,2,3\n1\n0,2\n0\n90\n5\nRotated\n",
+        extra_env=extra,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Rotation: output ID 0 (source ID 0) = 90 degrees" in result.stdout
+    calls = [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+    assert len(calls) == 1, result.stdout + result.stderr
+    call = calls[0]
+    assert call[call.index("--projection-pose-roll") + 1] == "0:90"
+    assert call[call.index("--track-order") + 1] == "0:0,0:2,0:3"
+    assert call[call.index("--title") + 1] == "Rotated"
+    assert _observed_fake_identification(env, source) == actual
+
+
+@pytest.mark.parametrize("selected,expected", [("3", 90), ("2", -90)])
+@pytest.mark.parametrize("corruption", ["zero", "nearby"])
+def test_mkv_utils_rotation_oracle_rejects_wrong_staged_projection(env, selected, expected, corruption):
+    source = _mkv_file(env, "rotation mismatch.mkv")
+    original = _integration_model()
+    original["tracks"][0]["properties"]["projection_pose_roll"] = -90.0
+    actual = _integration_output(original, [0, 1, 2, 3])
+    # Neither an explicit rotation nor an ordinary reorder may publish when
+    # the staged file contains a different projection.
+    actual["tracks"][0]["properties"]["projection_pose_roll"] = 0.0 if corruption == "zero" else expected + 0.001
+    extra = _integration_manifest(env, {source: original}, stage={str(source): actual})
+    answers = "2\n3\n0\n90\n\n" if selected == "3" else "2\n2\n0,1,2,3\n\n"
+    result = _run_mkv_utils(env, fzf_responses=[[str(source)]], input_data=answers, extra_env=extra)
+    assert result.returncode != 0
+    assert "projection_pose_roll differs" in result.stdout + result.stderr
+    assert source.read_bytes() == b"payload"
+    assert not list(env["workdir"].glob(".mkvutil-*"))
+
+
+def test_mkv_utils_rotation_dry_run_keeps_source_and_reports_selection(env):
+    source = _mkv_file(env, "rotation dry.mkv")
+    original = _integration_model()
+    extra = _integration_manifest(env, {source: original})
+    result = _run_mkv_utils(
+        env, "--dry-run", fzf_responses=[[str(source)]],
+        input_data="2\n3\n0\n0\n\n", extra_env=extra,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Rotation: output ID 0 (source ID 0) = 0 degrees" in result.stdout
+    assert "Mux (DRYRUN) 3: rotate" in result.stdout
+    assert source.read_bytes() == b"payload"
+    assert not [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+
+
+def test_mkv_utils_rotation_rejects_no_video_and_back(env):
+    source = _mkv_file(env, "audio only.mka")
+    original = _integration_model([(0, "audio", "A_AAC", True)])
+    extra = _integration_manifest(env, {source: original})
+    result = _run_mkv_utils(env, fzf_responses=[[str(source)]], input_data="2\n3\ne\n", extra_env=extra)
+    assert "Cannot rotate: no retained video track" in result.stderr
+    assert source.read_bytes() == b"payload"
+    assert not [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+
+
+def test_mkv_utils_rotation_rejects_complex_projection_before_write(env):
+    source = _mkv_file(env, "spherical.mkv")
+    original = _integration_model()
+    original["tracks"][0]["properties"]["projection_type"] = 1
+    extra = _integration_manifest(env, {source: original})
+    result = _run_mkv_utils(
+        env, fzf_responses=[[str(source)]], input_data="2\n3\n0\n90\n\nn\n", extra_env=extra,
+    )
+    assert "Cannot override rotation on an unsupported video projection" in result.stderr
+    assert source.read_bytes() == b"payload"
+    assert not [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+
+
+def test_mkv_utils_rotation_checks_output_binding_against_each_source(env):
+    first = _mkv_file(env, "first rotation.mkv")
+    second = _mkv_file(env, "second rotation.mkv")
+    first_model = _integration_model([(0, "audio", "A_AAC", True), (1, "video", "V_MPEG4/ISO/AVC", True),
+                                      (2, "video", "V_MPEG4/ISO/AVC", False)])
+    second_model = json.loads(json.dumps(first_model))
+    second_model["tracks"][1], second_model["tracks"][2] = second_model["tracks"][2], second_model["tracks"][1]
+    first_stage = _integration_output(first_model, [0, 1, 2])
+    first_stage["tracks"][1]["properties"]["projection_pose_roll"] = 90.0
+    extra = _integration_manifest(env, {first: first_model, second: second_model}, stage={str(first): first_stage})
+    result = _run_mkv_utils(
+        env, fzf_responses=[[str(first), str(second)]], input_data="2\n3\n1\n90\n\n",
+        extra_env=extra,
+    )
+    calls = [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+    assert len(calls) == 1, result.stdout + result.stderr
+    assert calls[0][-1] == str(first)
+    assert "Output ID 1: expected source ID 1; actual source ID 2" in result.stdout
+    assert second.read_bytes() == b"payload"
+
+
+def test_mkv_utils_rotation_reports_in_place_edit_mismatch(env):
+    source = _mkv_file(env, "edit rotation.mkv")
+    original = _integration_model()
+    original["tracks"][0]["properties"]["projection_pose_roll"] = -90.0
+    actual = json.loads(json.dumps(original))
+    actual["tracks"][0]["properties"]["projection_pose_roll"] = 90.0
+    actual["tracks"][1]["properties"]["track_name"] = "Renamed"
+    extra = _integration_manifest(env, {source: original}, post_edit={str(source): actual})
+    result = _run_mkv_utils(
+        env, fzf_responses=[[str(source)]], input_data="1\n4\n1\nRenamed\n", extra_env=extra,
+    )
+    assert result.returncode != 0
+    assert "validation failed" in (result.stdout + result.stderr).lower()
+    assert len(_command_argv(env, "mkvpropedit")) == 1
+
+
+def test_mkv_utils_rotation_reprompts_invalid_angle_and_preserves_zero(env):
+    source = _mkv_file(env, "rotation zero.mkv")
+    original = _integration_model()
+    original["tracks"][0]["properties"]["projection_pose_roll"] = -90.0
+    actual = _integration_output(original, [0, 1, 2, 3])
+    del actual["tracks"][0]["properties"]["projection_pose_roll"]
+    extra = _integration_manifest(env, {source: original}, stage={str(source): actual})
+    result = _run_mkv_utils(env, fzf_responses=[[str(source)]],
+                            input_data="2\n3\n0\n361\n0\n\n", extra_env=extra)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Current projection roll: output ID 0 (source ID 0) = -90" in result.stdout
+    assert "Invalid rotation" in result.stderr
+    assert "Rotation: output ID 0, source ID 0, 0 degrees" in result.stdout
+    calls = [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+    assert len(calls) == 1 and "0:0" in calls[0]
+
+
+def test_mkv_utils_rotation_back_does_not_write(env):
+    source = _mkv_file(env, "rotation back.mkv")
+    original = _integration_model()
+    extra = _integration_manifest(env, {source: original})
+    result = _run_mkv_utils(env, fzf_responses=[[str(source)]],
+                            input_data="2\n3\n0\ne\ne\n", extra_env=extra)
+    assert result.returncode == 0
+    assert source.read_bytes() == b"payload"
+    assert not [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+
+
+def test_mkv_utils_rotation_stale_source_fails_before_writer(env):
+    source = _mkv_file(env, "rotation stale.mkv")
+    original = _integration_model()
+    result = _run_planning_contract(env, r'''
+record="$(mkvutil_capture_source "$PWD/rotation stale.mkv")"
+MKVUTIL_SOURCES=("$record")
+mkvutil_configure_category mux 3 <<< $'0\n90\n\n'
+config="$MKVUTIL_CONFIG"
+job="$(mkvutil_plan_job "$record" "$config")"
+print -r -- 'external change' >> "$PWD/rotation stale.mkv"
+if mkvutil_execute_mux_job "$job"; then fail 'stale source was accepted'; fi
+jq -e '.status=="skipped" or .status=="failed"' <<< "$MKVUTIL_RESULT_JSON" >/dev/null
+print -r -- 'stale rotation source refused'
+''', {str(source): original})
+    assert "stale rotation source refused" in result.stdout
+    assert source.read_text().endswith("external change\n")
+
+
+def test_mkv_utils_analyze_reports_rotations_and_projection_without_double_count(env):
+    names = ["Reference.mkv", "Equivalent.mkv", "Rotated.mkv", "Both.mkv", "Spherical.mkv", "Bad.mkv"]
+    files = [_mkv_file(env, name) for name in names]
+    reference = _integration_model()
+    reference["tracks"][0]["properties"]["projection_pose_roll"] = 180
+    equivalent = json.loads(json.dumps(reference))
+    equivalent["tracks"][0]["properties"]["projection_pose_roll"] = -180
+    rotated = json.loads(json.dumps(reference))
+    rotated["tracks"][0]["properties"]["projection_pose_roll"] = -90
+    both = json.loads(json.dumps(rotated))
+    both["tracks"][1]["properties"]["codec_id"] = "A_OPUS"
+    spherical = json.loads(json.dumps(reference))
+    spherical["tracks"][0]["properties"].update(projection_type=1, projection_pose_pitch=10)
+    overrides = env["fake_bin"].parent / "analysis-rotation.json"
+    overrides.write_text(json.dumps({str(files[0]): reference, str(files[1]): equivalent,
+                                     str(files[2]): rotated, str(files[3]): both,
+                                     str(files[4]): spherical, str(files[5]): "{"}))
+    result = _run_mkv_utils(
+        env, input_data="4\n", fzf_responses=[list(map(str, files))],
+        extra_env={"TEST_FAKE_MKVMERGE_JSON_BY_PATH": str(overrides)},
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Video ID 0: rotation 180 degrees; projection type 0, yaw 0, pitch 0" in result.stdout
+    assert "Files analyzed: 5; Matching: 2; Mismatched: 3; Failed: 1; Not attempted: 0" in result.stdout
+    before, _, report = result.stdout.partition("Final report")
+    assert "Equivalent.mkv" not in result.stdout and "Rotated.mkv" not in before
+    _ascii_box_contains(report, "Track ID/type/codec mismatch", "Both.mkv")
+    _, _, rows = _ascii_box_contains(report, "Video rotation/projection mismatch",
+                                    "Rotated.mkv", "Both.mkv", "Spherical.mkv")
+    assert sum("rotation expected 180 degrees, observed -90 degrees" in row for row in rows) == 2
+    assert any("projection differs; expected type 0" in row and "observed type 1" in row for row in rows)
+    _ascii_box_contains(report, "Errors", "Bad.mkv")
+    assert all(path.read_bytes() == b"payload" for path in files)
+
+
+def test_mkv_utils_analyze_absent_rotation_equals_zero(env):
+    first = _mkv_file(env, "absent.mkv")
+    second = _mkv_file(env, "explicit zero.mkv")
+    reference = _integration_model()
+    explicit = json.loads(json.dumps(reference))
+    explicit["tracks"][0]["properties"].update(
+        projection_type=0, projection_pose_roll=0, projection_pose_yaw=0, projection_pose_pitch=0)
+    overrides = env["fake_bin"].parent / "analysis-zero.json"
+    overrides.write_text(json.dumps({str(first): reference, str(second): explicit}))
+    result = _run_mkv_utils(env, input_data="4\n", fzf_responses=[[str(first), str(second)]],
+                            extra_env={"TEST_FAKE_MKVMERGE_JSON_BY_PATH": str(overrides)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Video ID 0: rotation not set (0 degrees)" in result.stdout
+    assert "Files analyzed: 2; Matching: 2; Mismatched: 0; Failed: 0; Not attempted: 0" in result.stdout
+    assert "Video rotation/projection mismatch" not in result.stdout
+
+
+def test_mkv_utils_analyze_distinguishes_absent_and_nonzero_rotation(env):
+    first, second = _mkv_file(env, "reference zero.mkv"), _mkv_file(env, "rotated.mkv")
+    baseline = _integration_model()
+    rotated = json.loads(json.dumps(baseline))
+    rotated["tracks"][0]["properties"]["projection_pose_roll"] = -90
+    overrides = env["fake_bin"].parent / "analysis-absent-nonzero.json"
+    overrides.write_text(json.dumps({str(first): baseline, str(second): rotated}))
+    result = _run_mkv_utils(env, input_data="4\n", fzf_responses=[[str(first), str(second)]],
+                            extra_env={"TEST_FAKE_MKVMERGE_JSON_BY_PATH": str(overrides)})
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Files analyzed: 2; Matching: 1; Mismatched: 1; Failed: 0; Not attempted: 0" in result.stdout
+    assert "rotation expected not set (0 degrees), observed -90 degrees" in result.stdout
+
+
+def test_mkv_utils_analyze_detects_small_angle_and_summarizes_private_data(env):
+    first, second, third = [_mkv_file(env, name) for name in ("reference.mkv", "angle.mkv", "private.mkv")]
+    reference = _integration_model()
+    angle = json.loads(json.dumps(reference))
+    angle["tracks"][0]["properties"]["projection_pose_roll"] = 0.001
+    private = json.loads(json.dumps(reference))
+    private["tracks"][0]["properties"]["projection_private"] = "deadbeef" * 100
+    overrides = env["fake_bin"].parent / "analysis-precision.json"
+    overrides.write_text(json.dumps({str(first): reference, str(second): angle, str(third): private}))
+    result = _run_mkv_utils(env, input_data="4\n", fzf_responses=[[str(first), str(second), str(third)]],
+                            extra_env={"TEST_FAKE_MKVMERGE_JSON_BY_PATH": str(overrides)})
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Files analyzed: 3; Matching: 1; Mismatched: 2; Failed: 0; Not attempted: 0" in result.stdout
+    assert "observed 0.001 degrees" in result.stdout
+    assert "private data different" in result.stdout and "deadbeef" not in result.stdout
+
+
+def test_mkv_utils_rotate_skips_selected_rotation_mismatch_and_continues(env):
+    first, skipped, last = [_mkv_file(env, name) for name in ("First.mkv", "Different.mkv", "Last.mkv")]
+    reference = _integration_model([(0, "video", "V_MPEG4/ISO/AVC", True),
+                                    (1, "video", "V_MPEG4/ISO/AVC", False),
+                                    (2, "audio", "A_AAC", True)])
+    reference["tracks"][0]["properties"]["projection_pose_roll"] = -90
+    mismatch = json.loads(json.dumps(reference))
+    del mismatch["tracks"][0]["properties"]["projection_pose_roll"]
+    third = json.loads(json.dumps(reference))
+    third["tracks"][1]["properties"]["projection_pose_roll"] = 45
+    stages = {}
+    for file, model in ((first, reference), (last, third)):
+        output = _integration_output(model, [0, 1, 2])
+        output["tracks"][0]["properties"]["projection_pose_roll"] = 90
+        stages[str(file)] = output
+    extra = _integration_manifest(env, {first: reference, skipped: mismatch, last: third}, stage=stages)
+    result = _run_mkv_utils(env, fzf_responses=[[str(first), str(skipped), str(last)]],
+                            input_data="2\n3\n0\n90\n\n", extra_env=extra)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Done: 2; Failed: 0" in result.stdout
+    assert "Skipped: 1" in result.stdout
+    assert "rotation expected -90 degrees; actual not set (0 degrees)" in result.stdout
+    calls = [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+    assert [args[-1] for args in calls] == [str(first), str(last)]
+    assert skipped.read_bytes() == b"payload"
+    assert _observed_fake_identification(env, last)["tracks"][1]["properties"]["projection_pose_roll"] == 45
+
+
+def test_mkv_utils_rotate_zero_boundary_and_metadata_named_rotations(env):
+    first, zero, tiny = [_mkv_file(env, name) for name in ("Absent.mkv", "Explicit zero.mkv", "Tiny.mkv")]
+    original = _integration_model()
+    explicit = json.loads(json.dumps(original))
+    explicit["tracks"][0]["properties"]["projection_pose_roll"] = 0
+    difference = json.loads(json.dumps(original))
+    difference["tracks"][0]["properties"]["projection_pose_roll"] = 0.000001
+    stages = {}
+    for file, model in ((first, original), (zero, explicit)):
+        output = _integration_output(model, [0, 1, 2, 3])
+        output["tracks"][0]["properties"]["projection_pose_roll"] = 90
+        stages[str(file)] = output
+    extra = _integration_manifest(env, {first: original, zero: explicit, tiny: difference}, stage=stages)
+    result = _run_mkv_utils(env, fzf_responses=[[str(first), str(zero), str(tiny)]],
+                            input_data="2\n3\n0\n90\n\n", extra_env=extra)
+    assert result.returncode == 1, result.stdout + result.stderr
+    calls = [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+    assert [args[-1] for args in calls] == [str(first), str(zero)]
+    assert "rotation expected not set (0 degrees); actual 0.000001 degrees" in result.stdout
+    assert tiny.read_bytes() == b"payload"
+
+
+def test_mkv_utils_literal_rotations_title_and_mux_metadata(env):
+    title = _mkv_file(env, "title literal.mkv")
+    model = _integration_model()
+    title_actual = json.loads(json.dumps(model))
+    title_actual["container"]["properties"]["title"] = "rotations"
+    extra = _integration_manifest(env, {title: model}, post_edit={str(title): title_actual})
+    result = _run_mkv_utils(env, fzf_responses=[[str(title)]], input_data="1\n5\nrotations\n", extra_env=extra)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(_command_argv(env, "mkvpropedit")) == 1
+    assert len(_command_argv(env, "mkvmerge")) == 1
+
+    mux = _mkv_file(env, "mux literal.mkv")
+    actual = _integration_output(model, [0, 1, 2, 3])
+    actual["container"]["properties"]["title"] = "rotations"
+    extra = _integration_manifest(env, {mux: model}, stage={str(mux): actual})
+    result = _run_mkv_utils(env, fzf_responses=[[str(mux)]], input_data="2\n2\n0,1,2,3\n5\nrotations\n", extra_env=extra)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Done: 1; Failed: 0" in result.stdout
+
+
+@pytest.mark.parametrize("category", ["edit", "mux"])
+def test_mkv_utils_ordinary_operations_allow_different_rotations_per_file(env, category):
+    first, second = _mkv_file(env, "ordinary first.mkv"), _mkv_file(env, "ordinary second.mkv")
+    first_model = _integration_model()
+    second_model = json.loads(json.dumps(first_model))
+    first_model["tracks"][0]["properties"]["projection_pose_roll"] = -90
+    second_model["tracks"][0]["properties"]["projection_pose_roll"] = 90
+    states = {}
+    for file, model in ((first, first_model), (second, second_model)):
+        actual = _integration_output(model, [0, 1, 2, 3]) if category == "mux" else json.loads(json.dumps(model))
+        actual["tracks"][1]["properties"]["track_name"] = "rotations"
+        states[str(file)] = actual
+    extra = _integration_manifest(env, {first: first_model, second: second_model},
+                                  **({"stage": states} if category == "mux" else {"post_edit": states}))
+    answers = "2\n2\n0,1,2,3\n4\nrotations\nrotations\nrotations\nrotations\n" if category == "mux" else "1\n4\n1\nrotations\n"
+    if category == "mux":
+        for actual in states.values():
+            for track in actual["tracks"]:
+                track["properties"]["track_name"] = "rotations"
+        extra = _integration_manifest(env, {first: first_model, second: second_model}, stage=states)
+    result = _run_mkv_utils(env, fzf_responses=[[str(first), str(second)]], input_data=answers, extra_env=extra)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Done: 2; Failed: 0" in result.stdout
+    for file in (first, second):
+        assert _observed_fake_identification(env, file) == states[str(file)]
+
+
+def test_mkv_utils_analysis_large_projection_private_is_not_an_argument(env):
+    result = _run_planning_contract(env, r'''
+first="$(jq -cn '[{id:"0",roll:0,roll_set:false,yaw:0,pitch:0,projection:1,private:("abcd"*80000)}]')"
+second="$(jq -c '.[0].private="different"' <<< "$first")"
+result="$(_mkvutil_analysis_projection_differences "$first" "$first")"
+eq "$result" '' 'identical large private data'
+result="$(_mkvutil_analysis_projection_differences "$first" "$second")"
+[[ "$result" == *'private data different'* && "$result" != *'abcdabcd'* ]] || fail 'large private data report'
+print -r -- 'large private data handled'
+''', {})
+    assert "large private data handled" in result.stdout
+
+
+def test_mkv_utils_rotate_guard_angle_equivalence_and_snapshot_validation(env):
+    source = _mkv_file(env, "rotation reference.mkv")
+    model = _integration_model()
+    model["tracks"][0]["properties"]["projection_pose_roll"] = 180
+    result = _run_planning_contract(env, r'''
+record="$(mkvutil_capture_source "$PWD/rotation reference.mkv")"
+MKVUTIL_SOURCES=("$record")
+mkvutil_configure_category mux 3 <<< $'0\n90\n\n'
+config="$MKVUTIL_CONFIG"
+jq -e '.rotation_reference=={"0":{"roll":180,"roll_set":true,"flat":true}}' <<< "$config" >/dev/null
+bad="$(jq '.rotation_reference={"1":{"roll":180,"roll_set":true,"flat":true}}' <<< "$config")"
+reject mkvutil_validate_config "$bad"
+bad="$(jq '.rotation_reference["0"].roll_set=false' <<< "$config")"
+reject mkvutil_validate_config "$bad"
+bad="$(jq '.rotation_reference["0"].roll="180"' <<< "$config")"
+reject mkvutil_validate_config "$bad"
+equivalent="$(jq '.source_json |= (fromjson | .tracks[0].properties.projection_pose_roll=-180 | tojson)' <<< "$record")"
+mkvutil_target_mismatch "$equivalent" "$config"
+different="$(jq '.source_json |= (fromjson | .tracks[0].properties.projection_pose_roll=179.99 | tojson)' <<< "$record")"
+status_code=0; receipt="$(mkvutil_target_mismatch "$different" "$config")" || status_code=$?
+eq "$status_code" 3 'different original angle skipped'
+jq -e '.reasons|any(.reason=="rotation-mismatch" and .original_id=="0")' <<< "$receipt" >/dev/null
+print -r -- 'rotation comparison passed'
+''', {str(source): model})
+    assert "rotation comparison passed" in result.stdout
+
+
+def test_mkv_utils_rotate_skips_nonflat_source_with_matching_roll(env):
+    first, skipped = _mkv_file(env, "flat.mkv"), _mkv_file(env, "spherical.mkv")
+    original = _integration_model()
+    spherical = json.loads(json.dumps(original))
+    spherical["tracks"][0]["properties"]["projection_type"] = 1
+    output = _integration_output(original, [0, 1, 2, 3])
+    output["tracks"][0]["properties"]["projection_pose_roll"] = 90
+    extra = _integration_manifest(env, {first: original, skipped: spherical}, stage={str(first): output})
+    result = _run_mkv_utils(env, fzf_responses=[[str(first), str(skipped)]],
+                            input_data="2\n3\n0\n90\n\n", extra_env=extra)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "source projection is not flat like the reference" in result.stdout
+    assert "Done: 1; Failed: 0" in result.stdout and "Skipped: 1" in result.stdout
+    assert skipped.read_bytes() == b"payload"
+    calls = [args for args in _command_argv(env, "mkvmerge") if "-o" in args]
+    assert len(calls) == 1 and calls[0][-1] == str(first)

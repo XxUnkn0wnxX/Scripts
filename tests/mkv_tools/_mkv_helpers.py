@@ -115,6 +115,26 @@ if [ -n "$source_file" ]; then
 fi
 base="$(basename "$source_file")"
 
+if printf '%s' "$*" | grep -Fq -- 'format=format_name:stream=id,width,height:'; then
+  if [ -n "${TEST_FAKE_ROTATION_PROBES:-}" ]; then
+    "$TEST_REAL_PYTHON" - "$TEST_FAKE_ROTATION_PROBES" "$base" <<'PY'
+import json, sys
+from pathlib import Path
+value = json.loads(Path(sys.argv[1]).read_text())[sys.argv[2]]
+if value is None:
+    sys.exit(1)
+print(json.dumps(value))
+PY
+  else
+    case "$base" in
+      *.mkv|*.mk3d|*.webm) rotation_format='matroska,webm' ;;
+      *) rotation_format='mov,mp4,m4a,3gp,3g2,mj2' ;;
+    esac
+    printf '{"streams":[{"id":"0x1","width":360,"height":240,"disposition":{"attached_pic":0}}],"format":{"format_name":"%s"}}\\n' "$rotation_format"
+  fi
+  exit $?
+fi
+
 if printf '%s' "$*" | grep -Eq -- '-show_entries stream=codec_type'; then
   case "$base" in
     *nonvideo*|*notvideo*|*not_video*|*.txt)
@@ -604,6 +624,14 @@ if [ "${TEST_USE_REAL_JSON:-0}" = 1 ]; then
   fi
   exec "$TEST_REAL_JQ" "$@"
 fi
+
+# Rotation queries use real read-only JSON computation even for mkv_mux's
+# legacy fake-jq fixtures. Other pre-existing fake queries are unchanged.
+case "$*" in
+  *'def orientation:'*|*'.videos |'*|*'any(.[]; .roll!=0 or .yaw!=0)'*|*'def hex_id:'*|*'.container.type'*|*'.[]|[.id,.roll,.yaw]'*|*'.videos[0].attached'*|*'.format|split(",")|index("matroska")'*|*'.projection_pose_pitch'*|*'.type!=0 or .private'*|*'.type==0 and .yaw'*|*'.roll=($angle|tonumber)'*|*'def close_angle'*)
+    exec "$TEST_REAL_JQ" "$@"
+    ;;
+esac
 
 if [ "$1" = "-r" ]; then
   shift
