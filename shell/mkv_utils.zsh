@@ -153,13 +153,18 @@ format_duration() {
 # A cached view is shared by listings and per-value metadata context. Native IDs
 # remain source IDs; only the final Mux view projects dense output positions.
 _mkvutil_track_view() {
-  local raw="$1" removed="${2-}" final_ids="${3-}" mode="${4:-source}"
-  jq -ec --arg removed "$removed" --arg final "$final_ids" --arg mode "$mode" '
+  local raw="$1" removed="${2-}" final_ids="${3-}" mode="${4:-source}" details="${5-}"
+  jq -ec --arg removed "$removed" --arg final "$final_ids" --arg mode "$mode" --arg details "$details" '
+    def rotation_details:
+      .properties |
+      (if has("projection_pose_roll") then "\(.projection_pose_roll // 0) degrees" else "not set (0 degrees)" end) as $roll |
+      " — rotation \($roll); projection type \(.projection_type // 0), yaw \(.projection_pose_yaw // 0), pitch \(.projection_pose_pitch // 0)";
     def row($id):
       (if $id==null then "Track:" else "Track ID \($id):" end) + " \(.type) (\(.properties.codec_id))"
       + (if (.properties.track_name // "")!="" then " [\(.properties.track_name)]" else "" end)
       + (if (.properties.language // .properties.language_ietf // "")!="" then
-          " [\(.properties.language // .properties.language_ietf)]" else "" end);
+          " [\(.properties.language // .properties.language_ietf)]" else "" end)
+      + (if $details=="rotation" and .type=="video" then rotation_details else "" end);
     .tracks as $tracks | ($removed|split(",")|map(select(length>0))) as $removed |
     [$tracks|to_entries[] | .key as $position | .value as $track |
       {source_id:($track.id|tostring),source_position:$position,track:$track,
@@ -210,7 +215,7 @@ _mkvutil_render_track_view() {
 display_track_info() {
   local source_file="$1" mkv_json="${2-}" view=""
   if (( $# < 2 )); then mkv_json="$(mkvmerge -J "$source_file" < /dev/null)" || return 1; fi
-  view="$(_mkvutil_track_view "$mkv_json" "${3-}" "${4-}" "${5:-source}")" || return 1
+  view="$(_mkvutil_track_view "$mkv_json" "${3-}" "${4-}" "${5:-source}" "${6-}")" || return 1
   _mkvutil_track_colours
   print -r -- '-----------------------  mkvmerge JSON track listing -----------------------'
   _mkvutil_render_track_view "$view" "$MKVUTIL_TRACK_RED" "$MKVUTIL_TRACK_YELLOW"
@@ -1925,7 +1930,7 @@ _mkvutil_analysis_projection_differences() {
 # Reuse identification, listing and the same ID/type/codec signatures as Mux.
 mkvutil_analyze_files() {
   local file="" record="" raw="" ids="" signature="" listing="" reference="" expected="" result=0
-  local reference_label="" stop_code=0 projection="" expected_projection="" projection_rows="" rotation_listing="" layout_match=0
+  local reference_label="" stop_code=0 projection="" expected_projection="" projection_rows="" layout_match=0
   local matching=0 analyzed=0
   local -a mismatched=() layout_mismatched=() failed=() missed=() mismatch_names=() error_names=() missed_names=() rotation_lines=()
   {
@@ -1941,8 +1946,7 @@ mkvutil_analyze_files() {
       projection="$(_mkvutil_analysis_projections "$raw" 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
       if [[ -z "$reference" ]]; then
         # Buffer before accepting the reference, so a partial listing is never displayed.
-        listing="$(display_track_info "$file" "$raw" 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
-        rotation_listing="$(jq -r '.[] | "Video ID \(.id): rotation \(if .roll_set then "\(.roll) degrees" else "not set (0 degrees)" end); projection type \(.projection), yaw \(.yaw), pitch \(.pitch)"' <<< "$projection")" || { failed+=("$file"); result=1; continue; }
+        listing="$(display_track_info "$file" "$raw" '' '' source rotation 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
         reference="$file"; expected="$signature"; expected_projection="$projection"
       fi
       projection_rows="$(_mkvutil_analysis_projection_differences "$expected_projection" "$projection" 2>/dev/null)" || { failed+=("$file"); result=1; continue; }
@@ -1978,7 +1982,6 @@ mkvutil_analyze_files() {
   if [[ -n "$reference" ]]; then
     print || result=1
     print -r -- "$listing" || result=1
-    [[ -z "$rotation_listing" ]] || print -r -- "$rotation_listing" || result=1
   fi
   mkvutil_ascii_box 'Final report' || result=1
   print -r -- 'Category: analysis; Main choice: 4'

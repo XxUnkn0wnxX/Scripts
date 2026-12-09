@@ -7326,8 +7326,12 @@ print -r -- 'stale rotation source refused'
 def test_mkv_utils_analyze_reports_rotations_and_projection_without_double_count(env):
     names = ["Reference.mkv", "Equivalent.mkv", "Rotated.mkv", "Both.mkv", "Spherical.mkv", "Bad.mkv"]
     files = [_mkv_file(env, name) for name in names]
-    reference = _integration_model()
+    reference = _integration_model([
+        (0, "video", "V_MPEG4/ISO/AVC", True), (1, "audio", "A_AAC", True),
+        (7, "video", "V_VP9", False), (9, "subtitles", "S_TEXT/ASS", False),
+    ])
     reference["tracks"][0]["properties"]["projection_pose_roll"] = 180
+    reference["tracks"][2]["properties"]["projection_pose_roll"] = 0
     equivalent = json.loads(json.dumps(reference))
     equivalent["tracks"][0]["properties"]["projection_pose_roll"] = -180
     rotated = json.loads(json.dumps(reference))
@@ -7345,9 +7349,15 @@ def test_mkv_utils_analyze_reports_rotations_and_projection_without_double_count
         extra_env={"TEST_FAKE_MKVMERGE_JSON_BY_PATH": str(overrides)},
     )
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "Video ID 0: rotation 180 degrees; projection type 0, yaw 0, pitch 0" in result.stdout
     assert "Files analyzed: 5; Matching: 2; Mismatched: 3; Failed: 1; Not attempted: 0" in result.stdout
     before, _, report = result.stdout.partition("Final report")
+    assert [line for line in before.splitlines() if line.startswith("Track ID ")] == [
+        "Track ID 0: video (V_MPEG4/ISO/AVC) [Original 0] [eng] — rotation 180 degrees; projection type 0, yaw 0, pitch 0",
+        "Track ID 1: audio (A_AAC) [Original 1] [eng]",
+        "Track ID 7: video (V_VP9) [Original 7] [eng] — rotation 0 degrees; projection type 0, yaw 0, pitch 0",
+        "Track ID 9: subtitles (S_TEXT/ASS) [Original 9] [eng]",
+    ]
+    assert "Video ID " not in before
     assert "Equivalent.mkv" not in result.stdout and "Rotated.mkv" not in before
     _ascii_box_contains(report, "Track ID/type/codec mismatch", "Both.mkv")
     _, _, rows = _ascii_box_contains(report, "Video rotation/projection mismatch",
@@ -7370,7 +7380,9 @@ def test_mkv_utils_analyze_absent_rotation_equals_zero(env):
     result = _run_mkv_utils(env, input_data="4\n", fzf_responses=[[str(first), str(second)]],
                             extra_env={"TEST_FAKE_MKVMERGE_JSON_BY_PATH": str(overrides)})
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Video ID 0: rotation not set (0 degrees)" in result.stdout
+    assert ("Track ID 0: video (V_MPEG4/ISO/AVC) [Original 0] [eng] — rotation not set (0 degrees)"
+            in result.stdout)
+    assert "Video ID 0:" not in result.stdout
     assert "Files analyzed: 2; Matching: 2; Mismatched: 0; Failed: 0; Not attempted: 0" in result.stdout
     assert "Video rotation/projection mismatch" not in result.stdout
 
