@@ -44,3 +44,5 @@ tests/*
 !tests/prowlarr_bigsur/*.py
 !tests/satisfactory_modeler/
 !tests/satisfactory_modeler/*.py
+!tests/jackett_bigsur/
+!tests/jackett_bigsur/*.py

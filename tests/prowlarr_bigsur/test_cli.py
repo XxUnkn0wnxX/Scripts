@@ -647,6 +647,23 @@ def test_user_domain_restores_exact_agent(env):
     assert f"Prowlarr patch: Reloading launch agent user/{os.getuid()}/local.test.prowlarr" in result.stdout
 
 
+def test_custom_agent_directory_and_filename(env):
+    target = app(env["root"] / "Prowlarr.app")
+    plist = _agent(env, target)
+    custom_dir = env["home"] / "Library/Custom LaunchAgents"
+    custom_dir.mkdir()
+    custom = custom_dir / "MyProwlarr.plist"
+    plist.rename(custom)
+    before = custom.read_bytes()
+    state = env["root"] / "job-state"; state.write_text("loaded")
+    result = run(env, str(target), extra={"PROWLARR_MANAGE_LAUNCH_AGENT":"true", "PROWLARR_LAUNCH_AGENT_DIR":str(custom_dir), "PROWLARR_LAUNCH_AGENT":"MyProwlarr", "JOB_STATE_FILE":str(state), "LOADED_EXEC":str(target / "Contents/MacOS/Prowlarr")})
+    assert result.returncode == 0, result.stderr
+    calls = env["log"].read_text()
+    assert f"launchctl bootout gui/{os.getuid()}/local.test.prowlarr" in calls
+    assert f"launchctl bootstrap gui/{os.getuid()} {custom}" in calls
+    assert custom.read_bytes() == before and not plist.exists()
+
+
 def test_interrupt_during_bootstrap_keeps_new_app_and_zip(env):
     target = app(env["root"] / "Prowlarr.app", "original")
     _agent(env, target)

@@ -43,22 +43,27 @@ prowlarr-update --dl pre
 
 ## Settings
 
-The globals at the top of the script also honor exported environment variables:
+The editable globals at the top of the script use the defaults below; no environment setup is required. Exported environment variables are optional overrides:
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `PROWLARR_MANAGE_LAUNCH_AGENT` | `true` | Inspect and preserve the matching agent's loaded state. Set exactly `false` to skip all agent handling. |
-| `PROWLARR_LAUNCH_AGENT` | `Prowlarr` | Filename under `$HOME/Library/LaunchAgents`; the `.plist` suffix is optional. Paths are rejected. |
+| `PROWLARR_LAUNCH_AGENT_DIR` | `$HOME/Library/LaunchAgents` | Absolute directory containing the LaunchAgent plist; paths with spaces are supported. |
+| `PROWLARR_LAUNCH_AGENT` | `Prowlarr` | Filename under the selected directory; `.plist` is optional. Paths are rejected here. |
 | `PROWLARR_BACKUP_ZIP` | `/Applications/Prowlarr.backup.zip` | Single backup ZIP path. The parent folder must already exist and be writable. |
 
 ```zsh
-export PROWLARR_LAUNCH_AGENT="Prowlarr"
-export PROWLARR_MANAGE_LAUNCH_AGENT=true
+# Optional: select an agent stored in a different folder for this invocation
+PROWLARR_LAUNCH_AGENT_DIR="$HOME/Library/Custom LaunchAgents" \
+PROWLARR_LAUNCH_AGENT="MyProwlarr" \
+zsh shell/prowlarr_bigsur.zsh --dl stable
 ```
 
 Both local and download modes read the plist's actual label and executable. A matching loaded agent is unloaded only after the candidate has been patched and verified, then restored from the same plist in its original user domain. A loaded but idle job counts as loaded. An initially unloaded agent stays unloaded; a missing plist does not create a job. The plist, arguments and environment are preserved.
 
 The configured agent must point to the selected app. When working on a separate offline copy, disable handling for that invocation as shown above.
+
+See the [example Prowlarr LaunchAgent](../../examples/launch-agents/Prowlarr.plist) for a starting configuration. Adjust the app path, locale and optional `DOTNET_SYSTEM_NET_DISABLEIPV6` setting for your own setup before copying it into the selected LaunchAgent directory. The example's `RunAtLoad` and `KeepAlive` settings mean loading it starts Prowlarr; do not load it until you are ready.
 
 Restoring a loaded LaunchAgent can start Prowlarr. The script does not configure Prowlarr's custom updater hook. Invoke it directly or through your alias.
 

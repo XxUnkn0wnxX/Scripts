@@ -33,7 +33,7 @@ def run(env,*args,extra=None):
             if arg.endswith(".app"):
                 assert (env["root"] / arg).resolve().is_relative_to(env["root"]), "fixture app paths must stay inside the temporary root"
     variables=os.environ.copy()
-    variables.update({"HOME":str(env["home"]),"PATH":f'{env["bin"]}:{os.environ["PATH"]}',"CALL_LOG":str(env["log"]),"PROWLARR_MANAGE_LAUNCH_AGENT":"false","PROWLARR_LAUNCH_AGENT":"Prowlarr","PROWLARR_BACKUP_ZIP":str(env["root"] / "Prowlarr.backup.zip")})
+    variables.update({"HOME":str(env["home"]),"PATH":f'{env["bin"]}:{os.environ["PATH"]}',"CALL_LOG":str(env["log"]),"PROWLARR_MANAGE_LAUNCH_AGENT":"false","PROWLARR_LAUNCH_AGENT_DIR":str(env["home"] / "Library/LaunchAgents"),"PROWLARR_LAUNCH_AGENT":"Prowlarr","PROWLARR_BACKUP_ZIP":str(env["root"] / "Prowlarr.backup.zip")})
     # Never use the real shell's GitHub credentials in download fixtures.
     variables.pop("HOMEBREW_GITHUB_API_TOKEN", None)
     if extra: variables.update(extra)

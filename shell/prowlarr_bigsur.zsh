@@ -1,7 +1,9 @@
 #!/usr/bin/env zsh
 set -euo pipefail
 
+# Editable defaults; exported values are optional overrides.
 PROWLARR_MANAGE_LAUNCH_AGENT="${PROWLARR_MANAGE_LAUNCH_AGENT:-true}"
+PROWLARR_LAUNCH_AGENT_DIR="${PROWLARR_LAUNCH_AGENT_DIR:-$HOME/Library/LaunchAgents}"
 PROWLARR_LAUNCH_AGENT="${PROWLARR_LAUNCH_AGENT:-Prowlarr}"
 PROWLARR_BACKUP_ZIP="${PROWLARR_BACKUP_ZIP:-/Applications/Prowlarr.backup.zip}"
 
@@ -18,8 +20,9 @@ APP.app defaults to /Applications/Prowlarr.app. --dl defaults to stable;
 full x64 app in that family, regardless of the installed version.
 
 PROWLARR_MANAGE_LAUNCH_AGENT=true (default) preserves the loaded agent state.
-Set it to false to skip all agent handling. PROWLARR_LAUNCH_AGENT=Prowlarr
-selects ~/Library/LaunchAgents/Prowlarr.plist; a .plist suffix is optional.
+Set it to false to skip all agent handling. The editable defaults
+PROWLARR_LAUNCH_AGENT_DIR=~/Library/LaunchAgents and PROWLARR_LAUNCH_AGENT=Prowlarr
+select the plist; a .plist suffix is optional.
 
 Downloads are saved in ~/Downloads with the selected upstream filename.
 Release metadata uses HOMEBREW_GITHUB_API_TOKEN when exported (optional).
@@ -385,8 +388,9 @@ agent_snapshot() {
   [[ "$PROWLARR_MANAGE_LAUNCH_AGENT" == true ]] || return 0
   local name="$PROWLARR_LAUNCH_AGENT" program found=0 d
   [[ "$name" != */* && "$name" != *..* && -n "$name" ]] || { fail "LaunchAgent name must be a simple plist name"; return 1; }
+  [[ "$PROWLARR_LAUNCH_AGENT_DIR" == /* && ( ! -e "$PROWLARR_LAUNCH_AGENT_DIR" || -d "$PROWLARR_LAUNCH_AGENT_DIR" ) ]] || { fail "LaunchAgent directory must be an absolute directory path"; return 1; }
   [[ "$name" == *.plist ]] || name+=".plist"
-  plist_path="$HOME/Library/LaunchAgents/$name"
+  plist_path="${PROWLARR_LAUNCH_AGENT_DIR:A}/$name"
   [[ -f "$plist_path" ]] || return 0
   plist_present=1
   plist_hash="$(sha256_file "$plist_path")" || { fail "could not hash agent plist"; return 1; }
