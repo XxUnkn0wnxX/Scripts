@@ -102,6 +102,7 @@ PROMOTION = ('    <div id="can-upgrade-from-mono" hidden class="alert alert-info
 HTML_SUFFIX = '<div id="unrelated-notice">Another notice</div>\n'
 HTML_ORIGINAL = HTML_PREFIX + PROMOTION + HTML_SUFFIX
 HTML_PATCHED = HTML_PREFIX + HTML_SUFFIX
+NOTICE_LOG = "Removed the dashboard notice about switching from Mono to standalone Jackett (staged copy)"
 
 
 def bundle(directory: Path, version: str, marker: str):
@@ -199,6 +200,7 @@ def test_full_replacement_and_state(f, state):
     f.backup.write_text("previous backup")
     result=f.run(HOMEBREW_GITHUB_API_TOKEN="fixture-token")
     assert result.returncode==0, result.stdout+result.stderr
+    assert NOTICE_LOG in result.stdout
     f.assert_installed()
     assert f.calls()[:2]==["metadata auth","download"]
     actions=f.service_actions()
@@ -207,6 +209,42 @@ def test_full_replacement_and_state(f, state):
         assert "Unloading launch agent Jackett" in result.stdout and "Reloading launch agent Jackett" in result.stdout
     else: assert not actions and "Unloading launch agent" not in result.stdout and "Reloading launch agent" not in result.stdout
     assert "fixture-token" not in result.stdout+result.stderr
+
+
+@pytest.mark.parametrize("leftover", ["metadata", "unexpected", "replacement"])
+def test_finder_metadata_during_cleanup(f, leftover):
+    # Simulate Finder writing after rm has enumerated the transaction contents.
+    shim = f.bin / "rm"
+    shim.write_text(r'''#!/usr/bin/env zsh
+dir=${argv[-1]}
+if [[ ${dir:h} == "$HOME/Apps" && ${dir:t} == .Jackett-Mono.txn.* && -f "$dir/release.json" ]]; then
+  /bin/rm -rf -- "$dir"/*(DN) || exit 1
+  if [[ $LEFTOVER == replacement ]]; then
+    mv "$dir" "$FIXTURE_ROOT/retired" && mkdir "$dir" || exit 1
+  fi
+  : > "$dir/.DS_Store"
+  : > "$HOME/Apps/.Jackett-Mono.jackett-lock/.DS_Store"
+  [[ $LEFTOVER == unexpected ]] && print keep > "$dir/unexpected"
+  : > "$FIXTURE_ROOT/injected"
+  exec /bin/rmdir "$dir"
+fi
+exec /bin/rm "$@"
+''')
+    shim.chmod(0o755)
+    result = f.run(LEFTOVER=leftover, JACKETT_MANAGE_LAUNCH_AGENT="false")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (f.root / "injected").exists()
+    assert not (f.target.parent / ".Jackett-Mono.jackett-lock").exists()
+    if leftover == "metadata":
+        assert not result.stderr
+        f.assert_installed()
+        return
+    txn, = f.target.parent.glob(".Jackett-Mono.txn.*")
+    assert "WARNING" in result.stderr and str(txn) in result.stderr
+    if leftover == "replacement":
+        assert "identity changed" in result.stderr and (txn / ".DS_Store").exists()
+    else:
+        assert (txn / "unexpected").read_text() == "keep\n"
 
 
 def test_auth_rejected_then_anonymous(f):
@@ -235,7 +273,7 @@ def test_anonymous_noop_then_same_version_drift(f):
     f.set_state("running")
     result=f.run()
     assert result.returncode==0, result.stdout+result.stderr
-    assert "already matches upstream" in result.stdout and f.calls()==["metadata anonymous","download"] and not f.backup.exists()
+    assert "already matches the staged release" in result.stdout and f.calls()==["metadata anonymous","download"] and not f.backup.exists()
     (f.target/"Content/custom.js").write_text("old")
     (f.target/"Definitions/stale.yml").write_text("obsolete")
     result=f.run()
@@ -257,7 +295,7 @@ def test_same_version_promotion_only_drift_replaces_then_noop(f):
         assert tf.extractfile("Jackett-Mono/Content/index.html").read()==HTML_ORIGINAL.encode()
     backup_before=f.backup.read_bytes()
     result=f.run()
-    assert result.returncode==0 and "already matches upstream" in result.stdout
+    assert result.returncode==0 and "already matches the staged release" in result.stdout
     assert [c.split()[0] for c in f.service_actions()]==["bootout","bootstrap"]
     assert f.backup.read_bytes()==backup_before
 
@@ -269,6 +307,7 @@ def test_absent_or_changed_promotion_is_not_broadly_removed(f, markup):
     result=f.run()
     assert result.returncode==0, result.stdout+result.stderr
     assert (f.target/"Content/index.html").read_text()==markup
+    assert NOTICE_LOG not in result.stdout
     assert ("markup changed" in result.stdout)==(markup!=HTML_PATCHED)
 
 
@@ -326,7 +365,10 @@ def test_interrupt_during_swap_restores_old_and_running_state(f, rename):
 
 
 def test_lock_refuses_without_side_effects(f):
-    (f.target.parent/".Jackett-Mono.jackett-lock").mkdir()
+    lock = f.target.parent / ".Jackett-Mono.jackett-lock"
+    lock.mkdir()
+    (lock / ".DS_Store").touch()
     result=f.run()
     assert result.returncode!=0 and "Update lock exists" in result.stderr
+    assert (lock / ".DS_Store").exists()
     f.old_is_intact(); assert not f.backup.exists() and not (f.root/"commands.log").exists()

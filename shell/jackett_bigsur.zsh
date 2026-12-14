@@ -3,7 +3,7 @@ set -euo pipefail
 unsetopt xtrace
 umask 077
 
-# Update the official Jackett Mono release on older macOS; hide its standalone promotion.
+# Update the official Jackett Mono release on older macOS.
 # Editable defaults; exported values are optional overrides.
 JACKETT_INSTALL_DIR="${JACKETT_INSTALL_DIR:-$HOME/Apps/Jackett-Mono}"
 JACKETT_XDG_CONFIG_HOME="${JACKETT_XDG_CONFIG_HOME:-$HOME/Library/Application Support}"
@@ -16,7 +16,7 @@ usage() {
   cat <<'HELP'
 Usage: jackett_bigsur.zsh [--help]
 Download and verify the latest stable, complete official Jackett Mono release.
-Hide the standalone-upgrade promotion in the web interface (no other notices).
+Hide only the dashboard notice about switching from Mono to standalone Jackett.
 Unchanged bundles are a no-op; same-version modified bundles are replaced.
 The matching running LaunchAgent is stopped and restored. Missing/unloaded
 agents stay unloaded; a registered idle agent must be unloaded manually.
@@ -62,7 +62,7 @@ mono_path="${mono_path:A}"
 lock="$parent/.${base}.jackett-lock"
 mkdir "$lock" 2>/dev/null || die "Update lock exists: $lock"
 
-txn='' candidate='' original='' backup_temp='' original_id='' candidate_id=''
+txn='' txn_id='' lock_id='' candidate='' original='' backup_temp='' original_id='' candidate_id=''
 plist='' plist_hash='' label='' domain='' initial_pid='' REPLY='' job_pid=''
 restore_required=0 startup_possible=0 preserve_txn=0 swap_started=0 backup_published=0
 
@@ -103,7 +103,7 @@ validate_bundle() {
   REPLY="$ver"
 }
 
-# Remove only the informational, non-nested promotion div. Do not hide other
+# Remove only the informational, non-nested notice div. Do not hide other
 # notices, alter JavaScript, or touch the live bundle during preparation.
 patch_mono_promotion() {
   local html="$1/Content/index.html" filtered="$txn/index.patched.html"
@@ -111,16 +111,16 @@ patch_mono_promotion() {
     my $id = qr/\s+id\s*=\s*(?:"can-upgrade-from-mono"|\x27can-upgrade-from-mono\x27)/i;
     my $count = () = /$id/g;
     if ($count) {
-      die "Standalone promotion markup changed\n" unless $count == 1 &&
+      die "Standalone Jackett notice markup changed\n" unless $count == 1 &&
         s{^[ \t]*<div\b(?=[^>]*$id)[^>]*>(?:(?!<div\b|</div\b).)*</div\s*>[ \t]*(?:\r?\n|$)}{}ims;
     }
   ' "$html" > "$filtered"; then
-    log 'WARNING: Standalone promotion markup changed; leaving upstream HTML intact'
+    log 'WARNING: Standalone Jackett notice markup changed. Leaving the dashboard unchanged.'
     return 0
   fi
   if ! cmp -s "$html" "$filtered"; then
     cat "$filtered" > "$html" || die 'Could not patch staged web interface'
-    log 'Removed standalone Mono-upgrade promotion from staged web interface'
+    log 'Removed the dashboard notice about switching from Mono to standalone Jackett (staged copy)'
   fi
 }
 
@@ -262,6 +262,27 @@ restore_service() {
   restore_required=0
 }
 
+# Finder can write .DS_Store between the last directory scan and removal.
+# Retry only that file and rmdir, never a second recursive delete.
+remove_work_dir() {
+  local dir="$1" expected="$2" attempt detail
+  for attempt in 0 1 2; do
+    if [[ -z "$expected" || -L "$dir" || "$(identity "$dir" 2>/dev/null)" != "$expected" ]]; then
+      detail='Directory identity changed'
+      break
+    fi
+    if (( attempt )); then
+      [[ -f "$dir/.DS_Store" && ! -L "$dir/.DS_Store" ]] || break
+      detail="$(rm -f "$dir/.DS_Store" 2>&1)" || break
+    elif [[ "$dir" == "$txn" ]]; then
+      detail="$(rm -rf "$dir" 2>&1)" && return 0
+      continue
+    fi
+    detail="$(rmdir "$dir" 2>&1)" && return 0
+  done
+  print -ru2 -- "WARNING: Could not remove updater directory $dir ($detail)"
+}
+
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -288,8 +309,8 @@ cleanup() {
   if [[ -n "$backup_temp" && -f "$backup_temp" ]]; then rm -f "$backup_temp"; fi
   if (( preserve_txn )); then
     error "Recovery material retained at $txn; inspect before another update"; rc=1
-  elif [[ -n "$txn" && -d "$txn" ]]; then rm -rf "$txn"; fi
-  rmdir "$lock" 2>/dev/null || true
+  elif [[ -n "$txn" && -d "$txn" ]]; then remove_work_dir "$txn" "$txn_id"; fi
+  remove_work_dir "$lock" "$lock_id"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -297,7 +318,9 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+lock_id="$(identity "$lock")" || die 'Unable to identify update lock'
 txn="$(mktemp -d "$parent/.${base}.txn.XXXXXXXX")" || die 'Unable to create transaction directory'
+txn_id="$(identity "$txn")" || die 'Unable to identify transaction directory'
 original="$txn/original"
 candidate="$txn/unpack/Jackett"
 validate_bundle "$target" || die 'Existing installation is not a complete Jackett Mono bundle'
@@ -354,8 +377,8 @@ candidate_id="$(identity "$candidate")" || die 'Unable to identify staged bundle
 if [[ "$installed" == "$version" ]]; then
   diff_rc=0; diff -qr -x .DS_Store "$target" "$candidate" > "$txn/diff" || diff_rc=$?
   (( diff_rc <= 1 )) || die 'Unable to compare installed and upstream bundles'
-  if (( diff_rc == 0 )); then log "Jackett Mono $tag already matches upstream with the promotion override"; exit 0; fi
-  log "Refreshing $tag bundle from upstream with the promotion override"
+  if (( diff_rc == 0 )); then log "Jackett Mono $tag already matches the staged release"; exit 0; fi
+  log "Refreshing Jackett Mono $tag because the installed files differ from the staged release"
 fi
 
 agent_snapshot

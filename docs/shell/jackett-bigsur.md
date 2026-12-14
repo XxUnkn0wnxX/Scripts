@@ -4,7 +4,7 @@
 
 [`jackett_bigsur.zsh`](../../shell/jackett_bigsur.zsh) keeps Jackett current on older macOS using the **official Mono release**, rather than copying new tracker definitions into an outdated .NET installation. It targets Intel macOS Big Sur 11.x with Mono 6.12 installed.
 
-Jackett's modern macOS binaries use a newer .NET runtime. The upstream Mono build is maintained alongside them, includes the current server, updater, indexers and web interface, and runs with the separately installed Mono runtime. No Jackett source build, binary patch or compatibility cache is needed. The only cosmetic change is removal of the irrelevant standalone-version promotion from `Content/index.html`; security warnings and all other notices remain intact.
+Jackett's modern macOS binaries use a newer .NET runtime. The upstream Mono build is maintained alongside them, includes the current server, updater, indexers and web interface, and runs with the separately installed Mono runtime. No Jackett source build, binary patch or compatibility cache is needed. The updater removes only the dashboard notice suggesting a switch from Mono to standalone Jackett. Security warnings and all other notices remain intact.
 
 ## Basic Usage
 
@@ -22,7 +22,11 @@ alias jackettupdate='zsh "$HOME/Apps/Scripts/shell/jackett_bigsur.zsh"'
 jackettupdate
 ```
 
-Each run downloads the latest stable `Jackett.Binaries.Mono.tar.gz` from [official Jackett GitHub releases](https://github.com/Jackett/Jackett/releases). The updater requires the GitHub-provided SHA-256 digest and advertised archive size, verifies the archive and its managed assembly versions, and stages the complete release beside the installation. It removes the single standalone-upgrade promotion from the staged HTML before comparing it with the installed bundle. If the promotion is absent, no patch is needed; unexpected markup is left intact with a warning. An identical same-version file tree and content after this targeted change is a no-op (Finder's `.DS_Store` and permission-only differences are ignored); a modified same-version bundle is refreshed. A stable release older than the installed version is refused. The downloaded archive is temporary, not a second retained backup.
+Each run downloads the latest stable `Jackett.Binaries.Mono.tar.gz` from [official Jackett GitHub releases](https://github.com/Jackett/Jackett/releases). The updater requires the GitHub-provided SHA-256 digest and advertised archive size, verifies the archive and its managed assembly versions, and stages the complete release beside the installation.
+
+The notice removal message refers to the **staged copy** of `Content/index.html`. It can appear even when the installed bundle already matches and Jackett stays running. If the notice is absent, the updater skips the patch. If the notice's HTML has changed unexpectedly, the updater warns and leaves the page intact.
+
+The updater compares the prepared release with the installed bundle, ignoring Finder's `.DS_Store` files and permission-only differences. It skips an identical bundle, refreshes a modified bundle of the same version and refuses a downgrade. The downloaded archive is temporary.
 
 If `HOMEBREW_GITHUB_API_TOKEN` is exported, the release metadata request uses it first to avoid the lower anonymous API rate limit. If the authenticated request fails, the script retries without a key. If no key is present, metadata is requested anonymously. The token is not printed, included in command-line arguments, or sent to the archive download URL. No GitHub CLI login is required.
 
@@ -106,12 +110,14 @@ One `$HOME/Apps/Jackett-Mono.backup.tar.gz` is retained by default. It contains 
 
 Before startup is attempted, an interrupted or failed swap restores the original bundle and previously running agent where possible. If recovery identities are ambiguous, the script preserves transaction material and reports its location. After an attempted bootstrap, the new release and backup remain in place on failure because Jackett might already have migrated its configuration. A successful bootstrap is not a service health check. To restore manually, stop Jackett, inspect the archive with `tar -tzf`, then extract into an empty staging directory. Preserve the current folders separately and restore the matching bundle and configuration together from their respective archive roots, rather than overlaying old files on newer ones. Verify ownership, directory paths, and service settings before starting again.
 
-A per-installation lock prevents overlapping updater invocations. If a run is forcibly killed or the Mac loses power, inspect the sibling `.Jackett-Mono.jackett-lock` and `.Jackett-Mono.txn.*` directories (or the names corresponding to your installation) before attempting recovery; never remove a lock belonging to an active updater.
+A per-installation lock prevents overlapping updates. If Finder writes a `.DS_Store` file during cleanup, the updater checks that it still owns the directory, removes that file and retries removing the empty directory. If cleanup still fails, a warning identifies the directory to inspect.
+
+If a run is forcibly killed or the Mac loses power, inspect the sibling `.Jackett-Mono.jackett-lock` and `.Jackett-Mono.txn.*` directories (or the names corresponding to your installation) before attempting recovery. Never remove a lock belonging to an active updater.
 
 ## Requirements and Validation
 
 Run as the signed-in macOS user with write access to the bundle, its parent and the backup directory. The Mono SDK must provide `mono` and `monodis`; the updater uses zsh, `curl`, `jq`, `tar`, `gzip`, `shasum`, `diff`, `perl`, `lsof`, `ps`, `osascript` and macOS launchd/plist tools. Python is only used by the isolated test suite, not by the updater.
 
-Automated tests exercise staged full-archive replacement, same-version drift detection, promotion-only removal and preservation of security notices, metadata authentication/fallback, backup rotation, checksum and archive rejection, service-state preservation, interrupted swaps and recovery without launching Jackett. An isolated native update using official Mono release **v0.25.118** on Intel Big Sur verified the real archive SHA-256, complete replacement and backup permissions.
+Automated tests exercise staged full-archive replacement, same-version drift detection, targeted dashboard notice removal, preservation of security warnings, Finder metadata during cleanup, metadata authentication/fallback, backup rotation, checksum and archive rejection, service-state preservation, interrupted swaps and recovery without launching Jackett. An isolated native update using official Mono release **v0.25.118** on Intel Big Sur verified the real archive SHA-256, complete replacement and backup permissions.
 
-A subsequent authorized live update of **v0.25.118** on 2026-12-10 verified the actual unload/reload, a new running process, the existing authenticated Torznab capabilities endpoint (HTTP 200), unchanged production configuration/keys, a rotated private backup, and removal of only the promotion HTML element. A repeat live run was a no-op with the same process and backup. These checks do not test individual tracker logins or authenticated dashboard rendering; future releases still require runtime validation.
+A subsequent authorized live update of **v0.25.118** on 2026-12-10 verified the actual unload/reload, a new running process, the existing authenticated Torznab capabilities endpoint (HTTP 200), unchanged production configuration/keys, a rotated private backup, and removal of only the standalone Jackett notice. A repeat live run was a no-op with the same process and backup. These checks do not test individual tracker logins or authenticated dashboard rendering. Future releases still require runtime validation.
