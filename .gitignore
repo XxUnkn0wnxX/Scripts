@@ -33,24 +33,3 @@ nord_ovpn_auth.yml
 
 # Satisfactory Modeler launcher files
 shell/modeler/
-
-# Keep other new local test work ignored; named/versioned test suites below are exceptions.
-tests/*
-!tests/discord_install_manager/
-!tests/discord_install_manager/*.py
-!tests/codex_sync_model_provider/
-!tests/codex_sync_model_provider/*.py
-!tests/pyactivate/
-!tests/pyactivate/*.py
-!tests/codex_profiles/
-!tests/codex_profiles/*.py
-!tests/fetch_ios_pkgs/
-!tests/fetch_ios_pkgs/*.py
-!tests/prowlarr_bigsur/
-!tests/prowlarr_bigsur/*.py
-!tests/satisfactory_modeler/
-!tests/satisfactory_modeler/*.py
-!tests/jackett_bigsur/
-!tests/jackett_bigsur/*.py
-!tests/psn_account_id/
-!tests/psn_account_id/*.py
