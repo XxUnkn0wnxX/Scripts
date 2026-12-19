@@ -669,6 +669,120 @@ def test_lock_prevents_logout_during_refresh():
     assert path.is_file()
 
 
+def test_custom_home_sign_in_refresh_and_logout(tmp_path, monkeypatch, transport, capsys):
+    original = seed()
+    before = original.read_bytes()
+    home = tmp_path / "Custom Home" / "PSN"
+    folder = home / ".psn-auth"
+    path = folder / store.FILENAME
+    monkeypatch.setenv("PSNID_HOME", str(home))
+    monkeypatch.setattr(cli, "browser_login", lambda **kwargs: COOKIE)
+    assert cli.main(["--logout"]) == 0
+    assert not home.exists()
+    assert cli.main(["--auth"]) == 0
+    assert capsys.readouterr().out == OWNER_OUTPUT
+    assert store.load_session(path)["npsso"] == COOKIE
+    assert (folder / "session.lock").is_file()
+    if os.name != "nt":
+        assert folder.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    monkeypatch.chdir(tmp_path.parent)
+    seed(access=-60, remember=True)
+    assert cli.main(["--user", "Player_1"]) == 0
+    assert capsys.readouterr() == (PLAYER_OUTPUT, RENEWAL_NOTICE)
+    assert store.load_session(path)["tokens"]["refresh_token"] == "next-refresh"
+    with store.locked_session():
+        assert cli.main(["--logout"]) == 1
+    assert path.exists()
+    assert cli.main(["--logout"]) == 0
+    assert not path.exists() and original.read_bytes() == before
+
+    monkeypatch.delenv("PSNID_HOME")
+    assert cli.main(["--me"]) == 0
+    assert capsys.readouterr().out == OWNER_OUTPUT
+    assert transport == [
+        "authorize",
+        "authorization_code",
+        "profile",
+        "refresh_token",
+        "profile",
+        "profile",
+    ]
+
+
+def test_empty_home_keeps_the_existing_default(monkeypatch, tmp_path, transport, capsys):
+    path = seed()
+    monkeypatch.setenv("PSNID_HOME", "")
+    monkeypatch.chdir(tmp_path.parent)
+    assert cli.main(["--me"]) == 0
+    assert capsys.readouterr() == (OWNER_OUTPUT, "")
+    assert path == tmp_path / ".psn-auth" / store.FILENAME
+    assert transport == ["profile"]
+
+
+def test_custom_home_uses_destination_git_rules(tmp_path, monkeypatch, capsys):
+    scripts = tmp_path / "scripts"
+    other = tmp_path / "other"
+    for root in (scripts, other):
+        (root / ".git").mkdir(parents=True)
+    monkeypatch.setattr(store, "ROOT", scripts)
+    monkeypatch.setenv("PSNID_HOME", str(other / "private"))
+    run = Mock(return_value=SimpleNamespace(returncode=1))
+    monkeypatch.setattr(store.subprocess, "run", run)
+    assert cli.main(["--auth"]) == 1
+    assert "Git does not ignore" in capsys.readouterr().err
+    assert run.call_args.kwargs["cwd"] == other.resolve()
+    assert run.call_args.args[0][-1] == "private/.psn-auth/" + store.FILENAME
+    assert not (other / "private").exists()
+    assert not (scripts / ".psn-auth").exists()
+
+    monkeypatch.setenv("PSNID_HOME", str(tmp_path / "outside"))
+    run.reset_mock()
+    assert seed() == tmp_path.resolve() / "outside" / ".psn-auth" / store.FILENAME
+    run.assert_not_called()
+
+
+def test_cookie_login_uses_home_but_one_shot_lookup_skips_it(
+    tmp_path, monkeypatch, transport, cookie_endpoint, exported
+):
+    home = tmp_path / "private"
+    monkeypatch.setenv("PSNID_HOME", str(home))
+    args = ["--cookies", str(exported)]
+    assert cli.main([*args, "--me"]) == 0
+    assert not home.exists()
+    assert cli.main(args) == 0
+    assert store.load_session(home / ".psn-auth" / store.FILENAME)["account_id"] == OWNER
+    assert not (tmp_path / ".psn-auth").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions and directory symlinks")
+def test_custom_home_rejects_linked_or_shared_session_folder(tmp_path, monkeypatch):
+    home = tmp_path / "custom"
+    folder = home / ".psn-auth"
+    target = tmp_path / "unrelated"
+    home.mkdir()
+    target.mkdir(mode=0o700)
+    monkeypatch.setenv("PSNID_HOME", str(home))
+    folder.symlink_to(target, target_is_directory=True)
+    assert cli.main(["--auth"]) == 1
+    assert not list(target.iterdir())
+    folder.unlink()
+    folder.mkdir()
+    folder.chmod(0o755)
+    assert cli.main(["--auth"]) == 1
+    assert not list(folder.iterdir())
+
+
+def test_relative_home_never_falls_back_to_default(tmp_path, monkeypatch, capsys):
+    path = seed()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PSNID_HOME", "relative")
+    assert cli.main(["--logout"]) == 1
+    assert "PSNID_HOME" in capsys.readouterr().err
+    assert path.exists() and not (tmp_path / "relative").exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
 def test_permissions_and_symlink_checks(tmp_path):
     path = seed()

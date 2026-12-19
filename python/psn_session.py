@@ -31,6 +31,20 @@ def valid_npsso(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{64}", value) is not None
 
 
+def _session_folder() -> Path:
+    configured = os.environ.get("PSNID_HOME")
+    if not configured:
+        return ROOT / ".psn-auth"
+    try:
+        home = Path(configured).expanduser()
+        if home.is_absolute():
+            # Resolve the parent only. The session directory itself must not be a link.
+            return home.resolve() / ".psn-auth"
+    except (OSError, RuntimeError):
+        raise SessionError("Cannot resolve PSNID_HOME. Check the directory path.") from None
+    raise SessionError("Set PSNID_HOME to an absolute directory path.")
+
+
 def _check(path: Path, *, directory: bool = False) -> bool:
     try:
         info = path.lstat()
@@ -49,12 +63,18 @@ def _check(path: Path, *, directory: bool = False) -> bool:
     return True
 
 
+def _git_root(path: Path) -> Path | None:
+    """Find the checkout containing the session, including linked worktrees."""
+    return next((parent for parent in path.parents if (parent / ".git").exists()), None)
+
+
 def _verify_ignored(path: Path) -> None:
-    if (ROOT / ".git").exists():
+    repo = _git_root(path)
+    if repo is not None:
         try:
             check = subprocess.run(
-                ["git", "check-ignore", "--quiet", "--", path.relative_to(ROOT).as_posix()],
-                cwd=ROOT,
+                ["git", "check-ignore", "--quiet", "--", path.relative_to(repo).as_posix()],
+                cwd=repo,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -89,12 +109,15 @@ def _lock(fd: int) -> None:
 @contextmanager
 def locked_session(*, create: bool = False):
     """Keep the lock separate from the file replaced on refresh or removed on logout."""
-    folder = ROOT / ".psn-auth"
+    folder = _session_folder()
     path = folder / FILENAME
+    exists = _check(folder, directory=True)
     if create:
         _verify_ignored(path)
-        folder.mkdir(mode=0o700, exist_ok=True)
-    if not _check(folder, directory=True):
+        if not exists:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _check(folder, directory=True)
+    elif not exists:
         yield None
         return
     lock = folder / "session.lock"

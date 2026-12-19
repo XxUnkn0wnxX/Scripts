@@ -112,11 +112,34 @@ If you skipped sign-in, the first lookup prompts for Sony’s JSON or NPSSO and 
 
 ## Saved Session
 
-The script creates [Git-ignored](../../.gitignore) `.psn-auth/` in the repository root on sign-in. A successful sign-in replaces the previous account. [Session storage](../../python/psn_session.py) uses an owner-only plaintext `session.json` on macOS and Linux, or a [Windows-protected](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) `session.dat` on Windows.
+By default, signing in creates [Git-ignored](../../.gitignore) `.psn-auth/` in the repository root. A successful sign-in replaces the previous account in that folder. [Session storage](../../python/psn_session.py) uses an owner-only plaintext `session.json` on macOS and Linux, or a [Windows-protected](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) `session.dat` on Windows.
 
 `--me` and `--user` reuse the access token until it expires or Sony rejects it. You’ll see `Renewing PSN token…` once when renewal starts. If the refresh token expires or Sony rejects it, the script tries the saved NPSSO once.
 
 If prompted, sign in again with `--auth`, `--npsso` or `--cookies FILE`, then repeat the lookup.
+
+<details>
+<summary>Advanced — Choose a different session location</summary>
+
+Set `PSNID_HOME` to the absolute path of the **parent directory** for `.psn-auth/`. These examples put it in your home directory.
+
+**macOS and Linux**
+
+```bash
+export PSNID_HOME="$HOME"
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:PSNID_HOME = $HOME
+```
+
+Sign in once if the new location has no session. Switching locations leaves the previous session in place. Lookups, renewal and `--logout` use only the selected location. If it’s inside a Git checkout, Git must ignore the session file.
+
+To restore the repository default, run `unset PSNID_HOME` in Bash or Zsh, or `Remove-Item Env:PSNID_HOME` in PowerShell. An empty value also uses the default.
+
+</details>
 
 ## Troubleshooting
 
@@ -124,3 +147,18 @@ If prompted, sign in again with `--auth`, `--npsso` or `--cookies FILE`, then re
 - **Invalid cookies** — Check that your [cookie export](#cookie-file) includes cookies for `ca.account.sony.com`. If they’ve expired, sign in again and export a fresh copy.
 - **No NPSSO in the response** — Reload the session page in the browser profile you signed in with.
 - **Rate limited** — Wait before retrying.
+
+## Testing
+
+<details>
+<summary>🧪 Run the PSN tests</summary>
+
+From the repository root, [activate the virtual environment](#setup) and run the [PSN test suite](../../tests/psn_account_id/).
+
+```bash
+python -m pytest --disable-plugin-autoload tests/psn_account_id
+```
+
+The tests use temporary session folders and simulated Sony responses. They ignore any exported `PSNID_HOME` and leave your saved login untouched.
+
+</details>
