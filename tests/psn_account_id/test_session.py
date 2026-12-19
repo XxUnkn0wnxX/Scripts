@@ -29,6 +29,7 @@ OWNER_OUTPUT = (
     "Decimal (PSN Account ID): 81985529216486895\n"
     "Base64 (Chiaki): 782riWdFIwE=\n"
 )
+ME_OUTPUT = "PSN Online ID: ExamplePlayer\n" + OWNER_OUTPUT
 PLAYER_OUTPUT = (
     "Hex (Saves): 0000000000000010\nDecimal (PSN Account ID): 16\nBase64 (Chiaki): EAAAAAAAAAA=\n"
 )
@@ -69,8 +70,11 @@ def transport(monkeypatch):
             calls.append("authorize")
             assert headers["Cookie"] == "npsso=" + COOKIE
             return SimpleNamespace(headers={"location": "https://example.invalid/?code=fixture"})
-        calls.append("profile")
         assert headers["Authorization"].startswith("Bearer ")
+        if url.endswith(f"/{OWNER}/profiles"):
+            calls.append("online_id")
+            return response({"onlineId": "ExamplePlayer"})
+        calls.append("profile")
         if url.endswith("/accounts/me"):
             return response({"accountId": str(OWNER)})
         return response({"profile": {"accountId": "16", "onlineId": "Player_1"}})
@@ -218,7 +222,7 @@ def test_sign_in_prints_ids_only_without_a_saved_session(
     assert store.load_session(path)["tokens"]["refresh_token"] == "next-refresh"
 
     assert cli.main(["--me"]) == 0
-    assert capsys.readouterr() == (OWNER_OUTPUT, "")
+    assert capsys.readouterr() == (ME_OUTPUT, "")
     assert cli.main(["--logout"]) == 0
     assert capsys.readouterr().out == ""
     assert cli.main(args) == 0
@@ -233,8 +237,9 @@ def test_cookie_lookup_skips_stored_session_and_lock(
     before = path.read_bytes()
     with store.locked_session():
         assert cli.main(["--cookies", str(exported), *lookup]) == 0
-    assert capsys.readouterr().out == (OWNER_OUTPUT if lookup == ["--me"] else PLAYER_OUTPUT)
-    assert transport == ["authorize", "authorization_code", "profile"]
+    assert capsys.readouterr().out == (ME_OUTPUT if lookup == ["--me"] else PLAYER_OUTPUT)
+    details = ["online_id"] if lookup == ["--me"] else []
+    assert transport == ["authorize", "authorization_code", "profile", *details]
     assert path.read_bytes() == before
 
 
@@ -326,7 +331,7 @@ def test_browser_auth_and_reuse(monkeypatch, transport, capsys, tmp_path):
 @pytest.mark.parametrize(
     "args,output",
     [
-        (["--me"], OWNER_OUTPUT),
+        (["--me"], ME_OUTPUT),
         (["--user", "Player_1"], PLAYER_OUTPUT),
         (["-u", "Player_1"], PLAYER_OUTPUT),
     ],
@@ -342,7 +347,7 @@ def test_first_lookup_saves_owner_and_reuses_session(
     record = store.load_session(tmp_path / ".psn-auth" / store.FILENAME)
     assert record["npsso"] == COOKIE and record["account_id"] == OWNER
     assert cli.main(["--me"]) == 0
-    assert capsys.readouterr() == (OWNER_OUTPUT, "")
+    assert capsys.readouterr() == (ME_OUTPUT, "")
     assert prompt.call_count == 1 and transport.count("authorize") == 1
 
 
@@ -433,7 +438,7 @@ def test_rotated_token_survives_failed_lookup(monkeypatch, transport, capsys, er
     assert transport == ["refresh_token"]
     assert store.load_session(path)["tokens"]["refresh_token"] == "next-refresh"
     assert cli.main(["--me"]) == 0
-    assert transport == ["refresh_token", "profile"]
+    assert transport == ["refresh_token", "profile", "online_id"]
 
 
 def test_early_unauthorized_refreshes_only_once(monkeypatch, transport, capsys):
@@ -450,20 +455,44 @@ def test_early_unauthorized_refreshes_only_once(monkeypatch, transport, capsys):
 def test_early_rejection_recovers_without_login(monkeypatch, transport, capsys):
     path = seed()
     request = Mock(
-        side_effect=[PSNAWPUnauthorizedError("revoked"), response({"accountId": str(OWNER)})]
+        side_effect=[
+            PSNAWPUnauthorizedError("revoked"),
+            response({"accountId": str(OWNER)}),
+            response({"onlineId": "ExamplePlayer"}),
+        ]
     )
     monkeypatch.setattr(RequestBuilder, "get", request)
     assert cli.main(["--me"]) == 0
-    assert transport == ["refresh_token"] and request.call_count == 2
+    assert transport == ["refresh_token"] and request.call_count == 3
     assert store.load_session(path)["tokens"]["refresh_token"] == "next-refresh"
-    assert capsys.readouterr() == (OWNER_OUTPUT, RENEWAL_NOTICE)
+    assert capsys.readouterr() == (ME_OUTPUT, RENEWAL_NOTICE)
 
 
 def test_usable_access_token_outlives_refresh(transport, capsys):
     seed(refresh=-30, remember=True)
     assert cli.main(["--me"]) == 0
-    assert capsys.readouterr() == (OWNER_OUTPUT, "")
-    assert transport == ["profile"]
+    assert capsys.readouterr() == (ME_OUTPUT, "")
+    assert transport == ["profile", "online_id"]
+
+
+@pytest.mark.parametrize(
+    "profile,hint",
+    [
+        (response({}), "Could not retrieve"),
+        (response({"onlineId": "bad\nname"}), "Could not retrieve"),
+        (requests.ConnectionError("private-value"), "Could not retrieve"),
+        (PSNAWPTooManyRequestsError("private-value"), "rate-limited"),
+    ],
+)
+def test_me_keeps_ids_if_name_is_unavailable(profile, hint, monkeypatch, transport, capsys):
+    path = seed(access=-60, remember=True)
+    request = Mock(side_effect=[response({"accountId": str(OWNER)}), profile])
+    monkeypatch.setattr(RequestBuilder, "get", request)
+    assert cli.main(["--me"]) == 0
+    out, err = capsys.readouterr()
+    assert out == OWNER_OUTPUT and hint in err and "private-value" not in err
+    assert request.call_count == 2 and transport == ["refresh_token"]
+    assert store.load_session(path)["tokens"]["refresh_token"] == "next-refresh"
 
 
 @pytest.mark.parametrize(
@@ -510,20 +539,21 @@ def test_network_error_does_not_trigger_renewal(monkeypatch, transport, capsys):
 
 @pytest.mark.parametrize(
     "args,output",
-    [(["--me"], OWNER_OUTPUT), (["--user", "Player_1"], PLAYER_OUTPUT)],
+    [(["--me"], ME_OUTPUT), (["--user", "Player_1"], PLAYER_OUTPUT)],
     ids=["me", "user"],
 )
 def test_expired_access_renews_before_lookup(args, output, transport, capsys):
     path = seed(access=-60, remember=True)
+    calls = ["profile", "online_id"] if args == ["--me"] else ["profile"]
     assert cli.main(args) == 0
     assert capsys.readouterr() == (output, RENEWAL_NOTICE)
-    assert transport == ["refresh_token", "profile"]
+    assert transport == ["refresh_token", *calls]
     saved = store.load_session(path)
     assert saved["tokens"]["refresh_token"] == "next-refresh"
     assert saved["account_id"] == OWNER and saved["npsso"] == COOKIE
     assert cli.main(args) == 0
     assert capsys.readouterr() == (output, "")
-    assert transport == ["refresh_token", "profile", "profile"]
+    assert transport == ["refresh_token", *calls, *calls]
 
 
 @pytest.mark.parametrize("args", [["--me"], ["--user", "Player_1"]])
@@ -593,8 +623,8 @@ def test_oauth_string_error_on_refresh(monkeypatch, transport, remember, capsys)
     assert send.call_count == 1 and "private-value" not in out + err
     assert err.count(RENEWAL_NOTICE) == 1
     if remember:
-        assert (out, err) == (OWNER_OUTPUT, RENEWAL_NOTICE)
-        assert transport == ["authorize", "authorization_code", "profile"]
+        assert (out, err) == (ME_OUTPUT, RENEWAL_NOTICE)
+        assert transport == ["authorize", "authorization_code", "profile", "online_id"]
         assert store.load_session(path)["tokens"]["access_token"] == "next-access"
     else:
         assert SIGN_IN_HINT in err and not transport and not out
@@ -649,7 +679,7 @@ def test_one_shot_ignores_invalid_cache(monkeypatch, transport):
     monkeypatch.setattr(cli, "masked_input", lambda prompt: COOKIE)
     assert cli.main(["--no-session", "--me"]) == 0
     assert path.read_bytes() == b"invalid"
-    assert transport == ["authorize", "authorization_code", "profile"]
+    assert transport == ["authorize", "authorization_code", "profile", "online_id"]
 
 
 def test_session_json_is_indented_and_compact_files_still_load():
@@ -713,7 +743,7 @@ def test_custom_home_sign_in_refresh_and_logout(tmp_path, monkeypatch, transport
 
     monkeypatch.delenv("PSNID_HOME")
     assert cli.main(["--me"]) == 0
-    assert capsys.readouterr().out == OWNER_OUTPUT
+    assert capsys.readouterr().out == ME_OUTPUT
     assert transport == [
         "authorize",
         "authorization_code",
@@ -721,6 +751,7 @@ def test_custom_home_sign_in_refresh_and_logout(tmp_path, monkeypatch, transport
         "refresh_token",
         "profile",
         "profile",
+        "online_id",
     ]
 
 
@@ -729,9 +760,9 @@ def test_empty_home_keeps_the_existing_default(monkeypatch, tmp_path, transport,
     monkeypatch.setenv("PSNID_HOME", "")
     monkeypatch.chdir(tmp_path.parent)
     assert cli.main(["--me"]) == 0
-    assert capsys.readouterr() == (OWNER_OUTPUT, "")
+    assert capsys.readouterr() == (ME_OUTPUT, "")
     assert path == tmp_path / ".psn-auth" / store.FILENAME
-    assert transport == ["profile"]
+    assert transport == ["profile", "online_id"]
 
 
 def test_custom_home_uses_destination_git_rules(tmp_path, monkeypatch, capsys):

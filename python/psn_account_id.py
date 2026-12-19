@@ -200,8 +200,8 @@ def lookup(
     signed_in=False,
     no_session=False,
     cookies: Path | None = None,
-) -> int | None:
-    """Return the requested ID, or None when sign-in only replaced a session."""
+) -> tuple[int, str | None] | None:
+    """Return the account number and optional Online ID, or None on session replacement."""
     from psn_session import (
         SESSION_URL,
         SessionError,
@@ -219,6 +219,7 @@ def lookup(
         from psnawp_api.core.psnawp_exceptions import (
             PSNAWPAuthenticationError,
             PSNAWPBadRequestError,
+            PSNAWPError,
             PSNAWPForbiddenError,
             PSNAWPInvalidTokenError,
             PSNAWPNotFoundError,
@@ -233,6 +234,22 @@ def lookup(
         client = PSNAWP(npsso)
         client.authenticator.request_builder.session.hooks["response"].append(check_psn_response)
         return client
+
+    def result(client, account: int) -> tuple[int, str | None]:
+        if auth or online_id is not None:
+            return account, None
+        # Only --me needs the extra request. Reuse the verified account number.
+        try:
+            name = client.user(account_id=str(account)).online_id
+            if isinstance(name, str) and name.strip() and name.isprintable():
+                return account, name
+        except PSNAWPTooManyRequestsError:
+            print("Sony rate-limited the Online ID lookup. Try again later.", file=sys.stderr)
+            return account, None
+        except (PSNAWPError, OSError, ValueError, KeyError, TypeError):
+            pass
+        print("Could not retrieve your PSN Online ID. Showing account IDs only.", file=sys.stderr)
+        return account, None
 
     rejected = (PSNAWPAuthenticationError, PSNAWPInvalidTokenError, PSNAWPUnauthorizedError)
     # PSNAWP debug records can include headers, token responses and the NPSSO.
@@ -257,7 +274,7 @@ def lookup(
                     token = read_npsso()
                 client = make_client(token)
                 if one_shot:
-                    return get_account(client, online_id)
+                    return result(client, get_account(client, online_id))
 
                 # The saved account is always the owner, even on a first lookup of another player.
                 owner = get_account(client, None)
@@ -267,7 +284,9 @@ def lookup(
                     print("PSN session updated.", file=sys.stderr)
                     return None
                 print("PSN session saved.", file=sys.stderr)
-                return owner if online_id is None else get_account(client, online_id)
+                return result(
+                    client, owner if online_id is None else get_account(client, online_id)
+                )
 
             # PSNAWP 3.0.3 checks access expiry before every request. It can rotate
             # the refresh token even when the subsequent profile lookup fails.
@@ -292,7 +311,7 @@ def lookup(
                         if online_id is None and account != owner:
                             wrong_owner = True
                             raise SignInRequired("The saved account changed.")
-                        return account
+                        return result(client, account)
                     except rejected:
                         if (
                             not can_refresh
@@ -326,7 +345,7 @@ def lookup(
             if account != owner:
                 raise SignInRequired("Recovery returned a different account.")
             save_session(path, owner, client.authenticator.token_response, cookie)
-            return account if online_id is None else get_account(client, online_id)
+            return result(client, account if online_id is None else get_account(client, online_id))
     except SessionError:
         raise
     except rejected:
@@ -364,7 +383,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--npsso", action="store_true", help="already signed in? Open Sony’s NPSSO page"
     )
     source.add_argument("--logout", action="store_true", help="delete the local session")
-    source.add_argument("--me", action="store_true", help="look up your own account")
+    source.add_argument("--me", action="store_true", help="show your PSN Online ID and account IDs")
     source.add_argument(
         "--user",
         "-u",
@@ -421,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.user == "":
             args.user = terminal_input("PSN Online ID: ", masked=False)
-        account = lookup(
+        result = lookup(
             args.user,
             auth=args.auth,
             signed_in=args.npsso,
@@ -438,8 +457,11 @@ def main(argv: list[str] | None = None) -> int:
         print("\nLookup cancelled.", file=sys.stderr)
         return 130
 
-    if account is None:
+    if result is None:
         return 0
+    account, name = result
+    if name is not None:
+        print(f"PSN Online ID: {name}")
     encoded = base64.b64encode(account.to_bytes(8, "little")).decode("ascii")
     print(f"Hex (Saves): {account:016x}")
     print(f"Decimal (PSN Account ID): {account}")

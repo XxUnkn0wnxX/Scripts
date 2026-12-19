@@ -132,12 +132,17 @@ def test_user_uses_exact_profile(option, name, monkeypatch, capsys):
 
 
 def test_signed_in_account(monkeypatch, capsys):
-    req = fake_sony(monkeypatch, {"accountId": "81985529216486895"})
+    req = fake_sony(monkeypatch, {})
+    req.side_effect = [
+        SimpleNamespace(json=lambda: {"accountId": "81985529216486895"}),
+        SimpleNamespace(json=lambda: {"onlineId": "ExamplePlayer"}),
+    ]
     assert cli.main(["--me", "--no-session"]) == 0
     out, err = capsys.readouterr()
-    assert out == EXPECTED and "ssocookie" in err
-    assert req.call_count == 1
-    assert req.call_args.kwargs["url"].endswith("/accounts/me")
+    assert out == "PSN Online ID: ExamplePlayer\n" + EXPECTED and "ssocookie" in err
+    assert req.call_count == 2
+    assert req.call_args_list[0].kwargs["url"].endswith("/accounts/me")
+    assert req.call_args_list[1].kwargs["url"].endswith("/81985529216486895/profiles")
 
 
 @pytest.mark.parametrize(
@@ -149,9 +154,10 @@ def test_signed_in_account(monkeypatch, capsys):
     ],
 )
 def test_all_three_formats_for_same_account(monkeypatch, capsys, account, hex_value, encoded):
-    fake_sony(monkeypatch, {"accountId": str(account)})
+    fake_sony(monkeypatch, {"accountId": str(account), "onlineId": "ExamplePlayer"})
     assert cli.main(["--me", "--no-session"]) == 0
     assert capsys.readouterr().out == (
+        "PSN Online ID: ExamplePlayer\n"
         f"Hex (Saves): {hex_value}\n"
         f"Decimal (PSN Account ID): {account}\n"
         f"Base64 (Chiaki): {encoded}\n"

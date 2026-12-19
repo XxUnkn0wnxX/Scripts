@@ -4,9 +4,10 @@
 
 ↩️ [Back to repository README](../../README.md)
 
-[`psn_account_id.py`](../../python/psn_account_id.py) looks up your account or another player’s PSN Online ID. Every successful lookup prints the same account number in three formats.
+[`psn_account_id.py`](../../python/psn_account_id.py) shows your account number or another player’s in three formats. With `--me`, you also see your current PSN Online ID.
 
 ```text
+PSN Online ID: ExamplePlayer
 Hex (Saves): 0123456789abcdef
 Decimal (PSN Account ID): 81985529216486895
 Base64 (Chiaki): 782riWdFIwE=
@@ -103,7 +104,7 @@ If you skipped sign-in, the first lookup prompts for Sony’s JSON or NPSSO and 
     <tr><td><nobr><code>--auth</code></nobr></td><td>Sign in through the browser and save the session.</td></tr>
     <tr><td><nobr><code>--npsso</code></nobr></td><td>Open Sony’s session page if already signed in. Paste the response at the prompt.</td></tr>
     <tr><td><nobr><code>--cookies FILE</code></nobr></td><td>Sign in from an export. With <code>--me</code> or <code>-u</code>, use it once and leave the saved session alone.</td></tr>
-    <tr><td><nobr><code>--me</code></nobr></td><td>Look up your own account.</td></tr>
+    <tr><td><nobr><code>--me</code></nobr></td><td>Show your Online ID and account number. If the extra profile request fails, you still get all three number formats.</td></tr>
     <tr><td><nobr><code>--user [NAME]</code>, <code>-u [NAME]</code></nobr></td><td>Look up a player by Online ID. Omit the name to paste it at a prompt.</td></tr>
     <tr><td><nobr><code>--no-session</code></nobr></td><td>Look up a player without reading or saving a session.</td></tr>
     <tr><td><nobr><code>--logout</code></nobr></td><td>Remove the local session. Your browser stays signed in.</td></tr>
