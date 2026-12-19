@@ -21,6 +21,7 @@ Backup/
 # Local environment files
 .venv/
 .psn-auth/
+/.graphify/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
