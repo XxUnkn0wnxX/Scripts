@@ -7,6 +7,7 @@ import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 import requests
@@ -37,6 +38,23 @@ RENEWAL_NOTICE = "Renewing PSN token…\n"
 
 def response(data):
     return SimpleNamespace(json=lambda: data)
+
+
+def mock_http_response(monkeypatch, status, data):
+    """Run request preparation and response hooks without contacting Sony."""
+
+    def respond(request, **kwargs):
+        reply = requests.Response()
+        reply.status_code = status
+        reply.url = request.url
+        reply.request = request
+        reply._content = json.dumps(data).encode()
+        reply._content_consumed = True
+        return reply
+
+    send = Mock(side_effect=respond)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return send
 
 
 @pytest.fixture
@@ -87,6 +105,47 @@ def seed(*, access=3600, refresh=86400, remember=False, owner=OWNER):
     with store.locked_session(create=True) as path:
         store.save_session(path, owner, tokens, COOKIE if remember else None)
     return path
+
+
+@pytest.mark.parametrize(
+    "option,name",
+    [
+        ("--user", "Renée 🎮 プレイヤー"),
+        ("-u", " ../a/b?fields=other#fragment%2F "),
+        ("-u", '"quoted"'),
+        ("--user", "'quoted'"),
+        ("--user=", "--logout"),
+        ("-u", "O'Neil"),
+        ("--user", "a\nb"),
+        ("prompt", "--logout"),
+        ("prompt", "🎮 '\"$HOME `example` $(example) ; & | < > * #"),
+    ],
+)
+def test_literal_name_is_one_profile_segment(option, name, monkeypatch, capsys):
+    path = seed()
+    before = path.read_bytes()
+    prompt = Mock(return_value=name)
+    monkeypatch.setattr(cli, "terminal_input", prompt)
+    send = mock_http_response(monkeypatch, 200, {"profile": {"accountId": "16", "onlineId": name}})
+    if option == "prompt":
+        args = ["-u"]
+    elif option == "--user=":
+        args = [option + name]
+    else:
+        args = [option, name]
+    assert cli.main(args) == 0
+    assert capsys.readouterr() == (PLAYER_OUTPUT, "")
+    if option == "prompt":
+        prompt.assert_called_once_with("PSN Online ID: ", masked=False)
+    else:
+        prompt.assert_not_called()
+    assert send.call_count == 1 and path.read_bytes() == before
+    url = urlsplit(send.call_args.args[0].url)
+    assert url.scheme == "https" and url.hostname == "us-prof.np.community.playstation.net"
+    prefix, segment, endpoint = url.path.rsplit("/", 2)
+    assert prefix == "/userProfile/v1/users" and endpoint == "profile2"
+    assert unquote(segment) == name and not url.fragment
+    assert parse_qs(url.query) == {"fields": ["accountId,onlineId,currentOnlineId"]}
 
 
 @pytest.fixture
@@ -407,17 +466,46 @@ def test_usable_access_token_outlives_refresh(transport, capsys):
     assert transport == ["profile"]
 
 
-@pytest.mark.parametrize("error", [PSNAWPNotFoundError, PSNAWPTooManyRequestsError, OSError])
-def test_profile_failure_does_not_trigger_renewal(error, monkeypatch, transport, capsys):
+@pytest.mark.parametrize(
+    "status,hint",
+    [
+        (400, "Sony rejected the request"),
+        (403, "Sony denied access"),
+        (404, "No PSN account found for that Online ID"),
+        (429, "rate-limited"),
+        (503, "PSN could not complete"),
+    ],
+)
+def test_profile_failure_does_not_trigger_renewal(status, hint, monkeypatch, capsys):
     path = seed(remember=True)
     before = path.read_bytes()
-    request = Mock(side_effect=error("private"))
+    send = mock_http_response(monkeypatch, status, {"error": "private-value"})
+    assert cli.main(["--user", "Player_1"]) == 1
+    out, err = capsys.readouterr()
+    assert send.call_count == 1 and hint in err and "private-value" not in err
+    assert not out and RENEWAL_NOTICE not in err and SIGN_IN_HINT not in err
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_non_profile_404_is_not_a_missing_player(expired, monkeypatch, capsys):
+    seed(access=-60 if expired else 3600)
+    send = mock_http_response(monkeypatch, 404, {"error": {"message": "private-value"}})
+    assert cli.main(["-u", "Player_1"] if expired else ["--me"]) == 1
+    out, err = capsys.readouterr()
+    assert not out and "could not complete" in err and "private-value" not in err
+    assert "No PSN account found" not in err and send.call_count == 1
+
+
+def test_network_error_does_not_trigger_renewal(monkeypatch, transport, capsys):
+    seed(remember=True)
+    request = Mock(side_effect=requests.ConnectionError("private"))
     monkeypatch.setattr(RequestBuilder, "get", request)
     assert cli.main(["--user", "Player_1"]) == 1
     out, err = capsys.readouterr()
     assert request.call_count == 1 and transport == []
-    assert not out and RENEWAL_NOTICE not in err and SIGN_IN_HINT not in err
-    assert path.read_bytes() == before
+    assert not out and "connection" in err and "private" not in err
+    assert RENEWAL_NOTICE not in err and SIGN_IN_HINT not in err
 
 
 @pytest.mark.parametrize(
@@ -496,12 +584,9 @@ def test_oauth_string_error_on_refresh(monkeypatch, transport, remember, capsys)
             return self.request(method="post", **kwargs)
         return post(self, **kwargs)
 
-    reply = requests.Response()
-    reply.status_code = 400
-    reply._content = b'{"error":"invalid_grant","error_description":"private-value"}'
-    reply._content_consumed = True
-    send = Mock(return_value=reply)
-    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    send = mock_http_response(
+        monkeypatch, 400, {"error": "invalid_grant", "error_description": "private-value"}
+    )
     monkeypatch.setattr(RequestBuilder, "post", refresh)
     assert cli.main(["--me"]) == (0 if remember else 1)
     out, err = capsys.readouterr()

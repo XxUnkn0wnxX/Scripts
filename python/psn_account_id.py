@@ -14,6 +14,7 @@ import time
 import webbrowser
 from contextlib import nullcontext
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 
 def decimal_id(value: str) -> int:
@@ -22,27 +23,36 @@ def decimal_id(value: str) -> int:
     return int(value)
 
 
-def masked_input(prompt: str) -> str:
+def terminal_input(prompt: str, *, masked: bool) -> str:
     from psn_session import SessionError
 
+    unavailable = (
+        "Run the lookup in a terminal with masked input."
+        if masked
+        else "Enter the Online ID in a terminal or pass it with --user NAME."
+    )
     if not sys.stdin.isatty() or not sys.stderr.isatty():
-        raise SessionError("Run the lookup in a terminal with masked input.")
+        raise SessionError(unavailable)
     try:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.history import DummyHistory
         from prompt_toolkit.output import create_output
     except ImportError:
         raise SessionError(
-            "Install prompt-toolkit from requirements.txt for masked input."
+            "Install prompt-toolkit from requirements.txt for interactive input."
         ) from None
 
     # Explicit output keeps prompts off stdout and avoids the unmasked dumb-terminal fallback.
     # Bracketed paste lets a formatted JSON response arrive as a single input.
     try:
         session = PromptSession(history=DummyHistory(), output=create_output(stdout=sys.stderr))
-        return session.prompt(prompt, is_password=True)
+        return session.prompt(prompt, is_password=masked)
     except (EOFError, OSError):
-        raise SessionError("Run the lookup in a terminal with masked input.") from None
+        raise SessionError(unavailable) from None
+
+
+def masked_input(prompt: str) -> str:
+    return terminal_input(prompt, masked=True)
 
 
 def extract_npsso(value: str) -> str:
@@ -137,7 +147,8 @@ def browser_login(*, signed_in: bool) -> str:
 def get_account(client, online_id: str | None) -> int:
     from psn_session import SessionError
 
-    user = client.me() if online_id is None else client.user(online_id=online_id)
+    # PSNAWP inserts the argument directly into a URL path. Keep it in one segment.
+    user = client.me() if online_id is None else client.user(online_id=quote(online_id, safe=""))
     if online_id is not None and (
         not isinstance(user.online_id, str) or user.online_id.lower() != online_id.lower()
     ):
@@ -151,19 +162,35 @@ def get_account(client, online_id: str | None) -> int:
         raise SessionError("Sony returned an invalid account ID.") from None
 
 
-def check_oauth_error(response, **kwargs) -> None:
-    # PSNAWP 3.0.3 assumes "error" is an object. A string OAuth error would
-    # otherwise raise AttributeError before the normal recovery path can run.
-    if response.status_code not in (400, 401):
+def check_psn_response(response, **kwargs) -> None:
+    if response.status_code < 400:
         return
-    try:
-        data = response.json()
-    except ValueError:
-        return
-    if isinstance(data, dict) and data.get("error") in ("invalid_grant", "invalid_token"):
-        from psnawp_api.core.psnawp_exceptions import PSNAWPInvalidTokenError
 
-        raise PSNAWPInvalidTokenError("Sony rejected the session.")
+    from psnawp_api.core.request_builder import response_checker
+    from requests import Response
+
+    with response:
+        # A lookup can also hit the sign-in, token and account-owner endpoints.
+        if response.status_code == 404 and urlsplit(response.url or "").path.endswith("/profile2"):
+            from psn_session import SessionError
+
+            raise SessionError("No PSN account found for that Online ID. Check the spelling.")
+
+        if response.status_code in (400, 401):
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("error") in ("invalid_grant", "invalid_token"):
+                from psnawp_api.core.psnawp_exceptions import PSNAWPInvalidTokenError
+
+                raise PSNAWPInvalidTokenError("Sony rejected the session.")
+
+    # PSNAWP 3.0.3 assumes error bodies are nested dictionaries. Let its normal
+    # status mapping run without parsing or exposing arbitrary response text.
+    status = Response()
+    status.status_code = response.status_code
+    response_checker(status)
 
 
 def lookup(
@@ -184,15 +211,18 @@ def lookup(
         save_session,
     )
 
-    if online_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]{3,16}", online_id):
-        raise ValueError("Use a PSN Online ID of 3–16 letters, digits, underscores or hyphens.")
+    # Requests normalizes standalone dot segments even when percent-encoded.
+    if online_id in ("", ".", ".."):
+        raise ValueError("An empty name, '.' or '..' cannot identify a profile in the request URL.")
     try:
         from psnawp_api import PSNAWP
         from psnawp_api.core.psnawp_exceptions import (
             PSNAWPAuthenticationError,
             PSNAWPBadRequestError,
+            PSNAWPForbiddenError,
             PSNAWPInvalidTokenError,
             PSNAWPNotFoundError,
+            PSNAWPServerError,
             PSNAWPTooManyRequestsError,
             PSNAWPUnauthorizedError,
         )
@@ -201,7 +231,7 @@ def lookup(
 
     def make_client(npsso: str):
         client = PSNAWP(npsso)
-        client.authenticator.request_builder.session.hooks["response"].append(check_oauth_error)
+        client.authenticator.request_builder.session.hooks["response"].append(check_psn_response)
         return client
 
     rejected = (PSNAWPAuthenticationError, PSNAWPInvalidTokenError, PSNAWPUnauthorizedError)
@@ -303,13 +333,19 @@ def lookup(
         if cookies is not None:
             raise RuntimeError("Invalid cookies. Sign in and export fresh Sony cookies.") from None
         raise SignInRequired("Sony rejected the session.") from None
-    except PSNAWPNotFoundError:
-        raise RuntimeError("Sony could not find that account.") from None
+    except PSNAWPForbiddenError:
+        raise RuntimeError("Sony denied access to this request.") from None
+    except (PSNAWPNotFoundError, PSNAWPServerError):
+        raise RuntimeError("PSN could not complete the request. Try again later.") from None
     except PSNAWPTooManyRequestsError:
         raise RuntimeError("Sony rate-limited the lookup. Try again later.") from None
+    except PSNAWPBadRequestError:
+        raise RuntimeError("Sony rejected the request. Check the lookup details.") from None
+    except OSError:
+        raise RuntimeError("PSN lookup failed. Check your connection and try again.") from None
     except Exception:
         # Raw request exceptions can contain credentials or a response body.
-        raise RuntimeError("PSN lookup failed. Check your connection and try again.") from None
+        raise RuntimeError("PSN lookup failed unexpectedly. Try again later.") from None
     finally:
         logger.disabled = previous
 
@@ -329,7 +365,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     source.add_argument("--logout", action="store_true", help="delete the local session")
     source.add_argument("--me", action="store_true", help="look up your own account")
-    source.add_argument("--user", "-u", metavar="NAME", help="look up a PSN username")
+    source.add_argument(
+        "--user",
+        "-u",
+        metavar="NAME",
+        nargs="?",
+        const="",
+        help="look up a player or omit NAME to paste it",
+    )
     parser.add_argument(
         "--cookies",
         type=Path,
@@ -351,10 +394,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ):
             parser.error("--npsso takes no value. Paste the response at the masked prompt.")
     args = parser.parse_args(argv)
-    # Some launchers pass the surrounding quotes through to Python.
-    if args.user and args.user[0] in ('"', "'") and args.user[-1] == args.user[0]:
-        args.user = args.user[1:-1]
-
     is_lookup = args.me or args.user is not None
     if args.cookies is not None:
         if args.logout or args.npsso:
@@ -380,6 +419,8 @@ def main(argv: list[str] | None = None) -> int:
                     path.unlink(missing_ok=True)
             print("Local PSN session cleared.", file=sys.stderr)
             return 0
+        if args.user == "":
+            args.user = terminal_input("PSN Online ID: ", masked=False)
         account = lookup(
             args.user,
             auth=args.auth,

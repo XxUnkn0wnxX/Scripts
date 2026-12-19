@@ -118,20 +118,13 @@ def fake_sony(monkeypatch, data):
 
 @pytest.mark.parametrize("option", ["--user", "-u"])
 @pytest.mark.parametrize(
-    "quote,name",
-    [
-        ("", "player_1"),
-        ('"', "PlAyEr_1"),
-        ("'", "PLAYER_1"),
-        ("", "A_-"),
-        ('"', "Xx--__09Ab_-_9Zz"),
-    ],
+    "name", ["player_1", "PlAyEr_1", "A_-", "Xx--__09Ab_-_9Zz", "Ab", "A" * 40]
 )
-def test_user_uses_exact_profile(option, quote, name, monkeypatch, capsys):
+def test_user_uses_exact_profile(option, name, monkeypatch, capsys):
     req = fake_sony(
         monkeypatch, {"profile": {"accountId": "81985529216486895", "onlineId": name.swapcase()}}
     )
-    assert cli.main([option, f"{quote}{name}{quote}", "--no-session"]) == 0
+    assert cli.main([option, name, "--no-session"]) == 0
     out, err = capsys.readouterr()
     assert out == EXPECTED and "ssocookie" in err
     assert req.call_count == 1
@@ -185,7 +178,7 @@ def test_reject_wrong_or_invalid_profile(profile, monkeypatch, capsys):
     ("error", "hint"),
     [
         (PSNAWPAuthenticationError, "session"),
-        (PSNAWPNotFoundError, "find"),
+        (PSNAWPNotFoundError, "could not complete"),
         (PSNAWPTooManyRequestsError, "rate-limited"),
         (OSError, "connection"),
     ],
@@ -199,25 +192,19 @@ def test_errors_hide_sensitive_details(error, hint, monkeypatch, capsys):
     assert "sensitive-response" not in err and "x" * 64 not in err
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "Ab",
-        "A" * 17,
-        "not/an/id",
-        '"Player_1',
-        'Player_1"',
-        "'Player_1\"",
-        '""',
-        '"not/an/id"',
-        "Play'er",
-        'Play"er',
-        "Play`er",
-    ],
-)
-def test_invalid_name_does_not_prompt(name, capsys):
-    assert cli.main(["-u", name]) == 1
-    assert capsys.readouterr().out == ""
+@pytest.mark.parametrize("name", ["", ".", ".."])
+def test_missing_or_normalized_path_does_not_start_login(name, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "terminal_input", lambda *args, **kwargs: name)
+    assert cli.main(["-u"]) == 1
+    out, err = capsys.readouterr()
+    assert not out and "request URL" in err
+
+
+def test_prompt_requires_a_terminal(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    assert cli.main(["--user"]) == 1
+    out, err = capsys.readouterr()
+    assert not out and "--user NAME" in err
 
 
 def test_refuse_visible_input(monkeypatch, capsys):

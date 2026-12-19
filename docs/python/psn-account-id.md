@@ -89,7 +89,7 @@ Relative paths start in your current directory. In Bash or Zsh, you can also use
 .venv/bin/python python/psn_account_id.py --user "ExamplePlayer"
 ```
 
-Use the current [PSN Online ID](https://manuals.playstation.net/document/en/store/signup.html) with 3–16 letters, digits, hyphens or underscores. Single or double quotes around the ID are optional. You can shorten `--user` to `-u`.
+For names with quotes or symbols, run `--user` (or `-u`) without a name. Paste the exact text at the `PSN Online ID` prompt and press **Enter**. This keeps the name out of your shell command.
 
 If you skipped sign-in, the first lookup prompts for Sony’s JSON or NPSSO and saves your own session.
 
@@ -102,7 +102,7 @@ If you skipped sign-in, the first lookup prompts for Sony’s JSON or NPSSO and 
     <tr><td><nobr><code>--npsso</code></nobr></td><td>Open Sony’s session page if already signed in. Paste the response at the prompt.</td></tr>
     <tr><td><nobr><code>--cookies FILE</code></nobr></td><td>Sign in from an export. With <code>--me</code> or <code>-u</code>, use it once and leave the saved session alone.</td></tr>
     <tr><td><nobr><code>--me</code></nobr></td><td>Look up your own account.</td></tr>
-    <tr><td><nobr><code>--user NAME</code>, <code>-u NAME</code></nobr></td><td>Look up a player by Online ID.</td></tr>
+    <tr><td><nobr><code>--user [NAME]</code>, <code>-u [NAME]</code></nobr></td><td>Look up a player by Online ID. Omit the name to paste it at a prompt.</td></tr>
     <tr><td><nobr><code>--no-session</code></nobr></td><td>Look up a player without reading or saving a session.</td></tr>
     <tr><td><nobr><code>--logout</code></nobr></td><td>Remove the local session. Your browser stays signed in.</td></tr>
   </tbody>
@@ -118,6 +118,7 @@ If prompted, sign in again with `--auth`, `--npsso` or `--cookies FILE`, then re
 
 ## Troubleshooting
 
+- **No PSN account found** — Check the player's current Online ID. Sony may have changed or removed the old one.
 - **Invalid cookies** — Check that your [cookie export](#cookie-file) includes cookies for `ca.account.sony.com`. If they’ve expired, sign in again and export a fresh copy.
 - **No NPSSO in the response** — Reload the session page in the browser profile you signed in with.
 - **Rate limited** — Wait before retrying.
