@@ -64,11 +64,18 @@ Paste the **whole JSON response** or the **64-character NPSSO** at the masked pr
 
 ### Cookie File
 
+Sign in to PlayStation first. An export limited to `playstation.com` or `sonyentertainmentnetwork.com` leaves out the cookies needed for `ca.account.sony.com`. Choose either method in the same browser profile.
+
+- **Current site (recommended)** — Open [Sony’s session page](https://ca.account.sony.com/api/v1/ssocookie), then export cookies for that site from the open tab.
+- **All sites** — Export all cookies after signing in. You can skip visiting the session page. The file may also contain private sessions for other sites.
+
+Save the export as [Netscape cookies.txt](https://curl.se/docs/http-cookies.html) or a JSON array.
+
 ```bash
 .venv/bin/python python/psn_account_id.py --cookies ".tmp/cookies.txt"
 ```
 
-Export cookies for `ca.account.sony.com` from your signed-in browser as [Netscape cookies.txt](https://curl.se/docs/http-cookies.html) or a JSON array. The [importer](../../python/psn_cookies.py) sends only matching cookies to Sony’s session page and extracts the NPSSO automatically. The export stays unchanged.
+The [importer](../../python/psn_cookies.py) sends only matching cookies to Sony’s session page and extracts the NPSSO automatically. The export stays unchanged.
 
 Relative paths start in your current directory. In Bash or Zsh, you can also use a quoted path such as `--cookies "$SOMEXPORT/cookies.txt"`.
 
@@ -107,6 +114,6 @@ Lookups renew tokens as needed. If the refresh token expires or Sony rejects it,
 
 ## Troubleshooting
 
-- **Invalid cookies** — Sign in again and export fresh Sony cookies. A PlayStation-only export may omit Sony’s account cookies.
+- **Invalid cookies** — Check that your [cookie export](#cookie-file) includes cookies for `ca.account.sony.com`. If they’ve expired, sign in again and export a fresh copy.
 - **No NPSSO in the response** — Reload the session page in the browser profile you signed in with.
 - **Rate limited** — Wait before retrying.
