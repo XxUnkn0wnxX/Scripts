@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,62 +16,34 @@ import psn_account_id as cli
 
 
 # The number 0x0123456789abcdef becomes the bytes ef cd ab 89 67 45 23 01.
-EXPECTED = "Chiaki Base64  782riWdFIwE=\nPS4 save hex   0123456789abcdef\n"
+EXPECTED = (
+    "Hex (Saves): 0123456789abcdef\n"
+    "Decimal (PSN Account ID): 81985529216486895\n"
+    "Base64 (Chiaki): 782riWdFIwE=\n"
+)
 ORIGINAL_MASKED_INPUT = cli.masked_input
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["--decimal", "81985529216486895"],
-        ["--hex", "0x0123456789ABCDEF"],
-        ["--hex", "0123456789abcdef"],
-        ["--base64", "782riWdFIwE="],
-    ],
-)
-def test_equivalent_inputs_are_offline(args, capsys):
-    assert cli.main(args) == 0
-    assert capsys.readouterr() == (EXPECTED, "")
-
-
-@pytest.mark.parametrize(
-    ("args", "output"),
-    [
-        (["--decimal", "0", "--only", "hex"], "0000000000000000"),
-        (["--hex", "0000000000000010", "--only", "base64"], "EAAAAAAAAAA="),
-        (["--decimal", "10", "--only", "hex"], "000000000000000a"),
-        (["--base64", "AQAAAAAAAAA=", "--only", "hex"], "0000000000000001"),
-        (["--decimal", "18446744073709551615", "--only", "base64"], "//////////8="),
-    ],
-)
-def test_output_modes(args, output, capsys):
-    assert cli.main(args) == 0
-    assert capsys.readouterr() == (output + "\n", "")
+ORIGINAL_COPY_LINK = cli.copy_link
 
 
 @pytest.mark.parametrize(
     "args",
     [
         [],
-        ["--hex", "1", "--me"],
-        ["--signed-in", "--me"],
-        ["--remember-npsso", "--me"],
+        ["--user", "Player_1", "--me"],
+        ["--auth", "--signed-in"],
+        ["--npsso", "--me"],
         ["--no-session", "--auth"],
-        ["--only", "base64", "--logout"],
-        ["--cookies", "unused", "--hex", "0"],
         ["--cookies", "unused", "--logout"],
-        ["--cookies", "unused", "--signed-in"],
-        ["--cookies", "unused", "--me", "--remember-npsso"],
+        ["--cookies", "unused", "--npsso"],
         ["--cookies", "unused", "--no-session"],
-        ["--decimal", "-1"],
-        ["--decimal", "18446744073709551616"],
-        ["--decimal", "1_000"],
-        ["--hex", "10000000000000000"],
-        ["--hex", "xy"],
-        ["--base64", "AQ=="],
-        ["--base64", "AQAAAAAAAAA"],
-        ["--base64", "AQAAAAAAAAB="],  # Nonzero padding bits
-        ["--base64", "AQAAAAAAAAA=!"],
+        ["--remember-npsso", "--auth"],
+        ["--online-id", "Player_1"],
+        ["--username", "Player_1"],
+        ["--only", "base64", "--me"],
+        ["--only", "hex", "--user", "Player_1"],
+        ["--decimal", "10"],
+        ["--hex", "10"],
+        ["--base64", "AQAAAAAAAAA="],
     ],
 )
 def test_invalid_inputs_never_print_an_id(args, capsys):
@@ -78,6 +51,61 @@ def test_invalid_inputs_never_print_an_id(args, capsys):
         cli.main(args)
     assert error.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "args", [["--npsso", "private-value"], ["--npsso=private-value"], ["--npsso", "-" + "q" * 63]]
+)
+def test_npsso_never_echoes_an_accidental_argument(args, capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+    out, err = capsys.readouterr()
+    assert error.value.code == 2 and not out
+    assert "masked prompt" in err and "private-value" not in err and "q" * 63 not in err
+
+
+@pytest.mark.parametrize(
+    "platform,commands",
+    [
+        ("darwin", [["/usr/bin/pbcopy"]]),
+        ("win32", [["clip.exe"]]),
+        ("linux", [["wl-copy"]]),
+        ("linux", [["wl-copy"], ["xclip", "-selection", "clipboard"]]),
+        (
+            "linux",
+            [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]],
+        ),
+    ],
+)
+def test_link_clipboard_fallback(monkeypatch, platform, commands):
+    link = "https://ca.account.sony.com/api/v1/ssocookie"
+    run = Mock(side_effect=[FileNotFoundError()] * (len(commands) - 1) + [None])
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert ORIGINAL_COPY_LINK(link)
+    assert [call.args[0] for call in run.call_args_list] == commands
+    for call in run.call_args_list:
+        assert call.kwargs["input"] == link.encode("ascii")
+        assert call.kwargs["check"] and call.kwargs["timeout"] > 0
+
+
+def test_no_clipboard_keeps_printed_link(monkeypatch, capsys):
+    link = "https://www.playstation.com/acct/management"
+    run = Mock(
+        side_effect=[
+            FileNotFoundError(),
+            subprocess.CalledProcessError(1, "xclip"),
+            subprocess.TimeoutExpired("xsel", 2),
+        ]
+    )
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli.webbrowser, "open", Mock(return_value=False))
+    monkeypatch.setattr(cli, "copy_link", ORIGINAL_COPY_LINK)
+    monkeypatch.setattr(subprocess, "run", run)
+    cli.open_page(link)
+    out, err = capsys.readouterr()
+    assert not out and link in err and "Link copied" not in err
+    assert run.call_count == 3
 
 
 def fake_sony(monkeypatch, data):
@@ -88,37 +116,58 @@ def fake_sony(monkeypatch, data):
     return request
 
 
-def test_online_id_uses_exact_profile(monkeypatch, capsys):
+@pytest.mark.parametrize("option", ["--user", "-u"])
+def test_user_uses_exact_profile(option, monkeypatch, capsys):
     req = fake_sony(
         monkeypatch, {"profile": {"accountId": "81985529216486895", "onlineId": "Player_1"}}
     )
-    assert cli.main(["--online-id", "player_1"]) == 0
+    assert cli.main([option, "player_1", "--no-session"]) == 0
     out, err = capsys.readouterr()
-    assert out == EXPECTED and "No saved PSN session" in err and "--auth" in err
+    assert out == EXPECTED and "ssocookie" in err
     assert req.call_count == 1
     assert req.call_args.kwargs["url"].endswith("/player_1/profile2")
 
 
 def test_signed_in_account(monkeypatch, capsys):
     req = fake_sony(monkeypatch, {"accountId": "81985529216486895"})
-    assert cli.main(["--me", "--only", "base64"]) == 0
+    assert cli.main(["--me", "--no-session"]) == 0
     out, err = capsys.readouterr()
-    assert out == "782riWdFIwE=\n" and "--auth" in err and "ssocookie" in err
+    assert out == EXPECTED and "ssocookie" in err
     assert req.call_count == 1
     assert req.call_args.kwargs["url"].endswith("/accounts/me")
+
+
+@pytest.mark.parametrize(
+    "account,hex_value,encoded",
+    [
+        (1, "0000000000000001", "AQAAAAAAAAA="),
+        (16, "0000000000000010", "EAAAAAAAAAA="),
+        (18446744073709551615, "ffffffffffffffff", "//////////8="),
+    ],
+)
+def test_all_three_formats_for_same_account(monkeypatch, capsys, account, hex_value, encoded):
+    fake_sony(monkeypatch, {"accountId": str(account)})
+    assert cli.main(["--me", "--no-session"]) == 0
+    assert capsys.readouterr().out == (
+        f"Hex (Saves): {hex_value}\n"
+        f"Decimal (PSN Account ID): {account}\n"
+        f"Base64 (Chiaki): {encoded}\n"
+    )
 
 
 @pytest.mark.parametrize(
     "profile",
     [
         {"accountId": "1234", "onlineId": "Player_1", "currentOnlineId": "SomeoneElse"},
+        {"accountId": "0", "onlineId": "Player_1"},
+        {"accountId": "-1", "onlineId": "Player_1"},
         {"accountId": "18446744073709551616", "onlineId": "Player_1"},
         {"accountId": 1.25, "onlineId": "Player_1"},
     ],
 )
 def test_reject_wrong_or_invalid_profile(profile, monkeypatch, capsys):
     fake_sony(monkeypatch, {"profile": profile})
-    assert cli.main(["-u", "Player_1"]) == 1
+    assert cli.main(["-u", "Player_1", "--no-session"]) == 1
     assert capsys.readouterr().out == ""
 
 

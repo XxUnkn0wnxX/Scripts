@@ -24,5 +24,6 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", unexpected)
     monkeypatch.setattr(RequestBuilder, "__init__", init_transport)
     monkeypatch.setattr(cli.webbrowser, "open", unexpected)
+    monkeypatch.setattr(cli, "copy_link", Mock(return_value=False))
     monkeypatch.setattr("builtins.input", unexpected)
     monkeypatch.setattr(cli, "masked_input", unexpected)

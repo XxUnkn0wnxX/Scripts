@@ -23,6 +23,14 @@ import psn_session as store
 
 COOKIE = "q" * 60 + "A7b2"
 OWNER = 81985529216486895
+OWNER_OUTPUT = (
+    "Hex (Saves): 0123456789abcdef\n"
+    "Decimal (PSN Account ID): 81985529216486895\n"
+    "Base64 (Chiaki): 782riWdFIwE=\n"
+)
+PLAYER_OUTPUT = (
+    "Hex (Saves): 0000000000000010\nDecimal (PSN Account ID): 16\nBase64 (Chiaki): EAAAAAAAAAA=\n"
+)
 
 
 def response(data):
@@ -108,7 +116,7 @@ def cookie_endpoint(monkeypatch):
     return send
 
 
-@pytest.mark.parametrize("options", [[], ["--auth", "--remember-npsso"]])
+@pytest.mark.parametrize("options", [[], ["--auth"]])
 def test_netscape_sign_in_and_sony_scope(
     exported, cookie_endpoint, transport, capsys, options, monkeypatch
 ):
@@ -131,13 +139,13 @@ def test_netscape_sign_in_and_sony_scope(
     assert options_sent["verify"] and options_sent["timeout"] and not options_sent["proxies"]
     record = store.load_session(path)
     assert record["account_id"] == OWNER
-    assert record.get("npsso") == (COOKIE if options else None)
+    assert record["npsso"] == COOKIE
     out, err = capsys.readouterr()
-    assert "0123456789abcdef" in out
+    assert out == OWNER_OUTPUT
     assert "private-value" not in out + err + str(record) and COOKIE not in out + err
 
 
-@pytest.mark.parametrize("lookup", [["--me"], ["--username", "Player_1"]])
+@pytest.mark.parametrize("lookup", [["--me"], ["--user", "Player_1"]])
 def test_cookie_lookup_skips_stored_session_and_lock(exported, cookie_endpoint, transport, lookup):
     path = seed(owner=42)
     before = path.read_bytes()
@@ -178,8 +186,7 @@ def test_invalid_cookie_login_keeps_session(
     assert not transport and path.read_bytes() == before
 
 
-@pytest.mark.parametrize("remember", [True, False])
-def test_browser_auth_and_reuse(remember, monkeypatch, transport, capsys, tmp_path):
+def test_browser_auth_and_reuse(monkeypatch, transport, capsys, tmp_path):
     events = []
 
     def open_link(url, *, new):
@@ -201,20 +208,20 @@ def test_browser_auth_and_reuse(remember, monkeypatch, transport, capsys, tmp_pa
         return COOKIE
 
     monkeypatch.setattr(cli, "masked_input", input_value)
-    args = ["--auth"] + (["--remember-npsso"] if remember else [])
-    assert cli.main(args) == 0
+    assert cli.main(["--auth"]) == 0
     assert events == [
         "https://www.playstation.com/acct/management",
         "Enter",
         "https://ca.account.sony.com/api/v1/ssocookie",
     ]
+    assert [call.args[0] for call in cli.copy_link.call_args_list] == [events[0], events[2]]
     out, err = capsys.readouterr()
-    assert "782riWdFIwE=" in out and "0123456789abcdef" in out
+    assert out == OWNER_OUTPUT
     assert COOKIE not in out + err and "A7b2" not in err
     assert not logging.getLogger("psnawp").disabled
     path = tmp_path / ".psn-auth" / store.FILENAME
     record = store.load_session(path)
-    assert record.get("npsso") == (COOKIE if remember else None)
+    assert record["npsso"] == COOKIE
     assert set(record["tokens"]) == {
         "access_token",
         "refresh_token",
@@ -225,12 +232,35 @@ def test_browser_auth_and_reuse(remember, monkeypatch, transport, capsys, tmp_pa
         assert path.parent.stat().st_mode & 0o777 == 0o700
         assert path.stat().st_mode & 0o777 == 0o600
     monkeypatch.setattr(cli, "masked_input", lambda *_: pytest.fail("Unexpected login"))
-    assert cli.main(["--username", "Player_1", "--only", "hex"]) == 0
-    assert capsys.readouterr().out == "0000000000000010\n"
+    assert cli.main(["--user", "Player_1"]) == 0
+    assert capsys.readouterr().out == PLAYER_OUTPUT
     assert transport == ["authorize", "authorization_code", "profile", "profile"]
     assert cli.main(["--logout"]) == 0
     assert not path.exists()
     assert cli.main(["--logout"]) == 0
+
+
+@pytest.mark.parametrize(
+    "args,output",
+    [
+        (["--me"], OWNER_OUTPUT),
+        (["--user", "Player_1"], PLAYER_OUTPUT),
+        (["-u", "Player_1"], PLAYER_OUTPUT),
+    ],
+)
+def test_first_lookup_saves_owner_and_reuses_session(
+    args, output, tmp_path, monkeypatch, transport, capsys
+):
+    prompt = Mock(return_value=COOKIE)
+    monkeypatch.setattr(cli, "masked_input", prompt)
+    assert cli.main(args) == 0
+    out, err = capsys.readouterr()
+    assert out == output and "PSN session saved" in err
+    record = store.load_session(tmp_path / ".psn-auth" / store.FILENAME)
+    assert record["npsso"] == COOKIE and record["account_id"] == OWNER
+    assert cli.main(["--me"]) == 0
+    assert capsys.readouterr() == (OWNER_OUTPUT, "")
+    assert prompt.call_count == 1 and transport.count("authorize") == 1
 
 
 def test_early_json_paste_at_login_is_masked(monkeypatch, capsys, transport):
@@ -244,16 +274,27 @@ def test_early_json_paste_at_login_is_masked(monkeypatch, capsys, transport):
     assert COOKIE not in out + err and "0123456789abcdef" in out
 
 
-def test_signed_in_opens_json_only_and_extracts_cookie(monkeypatch, capsys, transport, tmp_path):
-    browser = Mock(return_value=True)
+@pytest.mark.parametrize("result", [True, False, OSError("browser unavailable")])
+def test_npsso_prints_and_opens_only_session_page(monkeypatch, capsys, transport, tmp_path, result):
+    browser = Mock(side_effect=[result])
+    cli.copy_link.return_value = True
     monkeypatch.setattr(cli.webbrowser, "open", browser)
     raw = json.dumps({"npsso": COOKIE, "expires_in": 812259, "ignored": "extra-private"})
     monkeypatch.setattr(cli, "masked_input", lambda prompt: raw)
-    assert cli.main(["--auth", "--signed-in", "--remember-npsso"]) == 0
+    assert cli.main(["--npsso"]) == 0
     browser.assert_called_once_with("https://ca.account.sony.com/api/v1/ssocookie", new=2)
     out, err = capsys.readouterr()
-    assert "https://ca.account.sony.com/api/v1/ssocookie" in err
+    assert (
+        "If your browser doesn’t open, open this link manually.\nhttps://ca.account.sony.com/api/v1/ssocookie\n"
+        in err
+    )
     assert "acct/management" not in err
+    if result is True:
+        cli.copy_link.assert_not_called()
+        assert "Link copied" not in err
+    else:
+        cli.copy_link.assert_called_once_with(store.SESSION_URL)
+        assert "Link copied" in err
     assert not any(s in out + err for s in [COOKIE, "extra-private", "812259", "A7b2"])
     assert transport == ["authorize", "authorization_code", "profile"]
     record = store.load_session(tmp_path / ".psn-auth" / store.FILENAME)
@@ -343,7 +384,7 @@ def test_fully_expired_session_prompts_for_auth(monkeypatch, transport, capsys):
     before = path.read_bytes()
     request = Mock(side_effect=PSNAWPUnauthorizedError("private-value"))
     monkeypatch.setattr(RequestBuilder, "get", request)
-    assert cli.main(["--username", "Player_1"]) == 1
+    assert cli.main(["--user", "Player_1"]) == 1
     out, err = capsys.readouterr()
     assert request.call_count == 1
     assert not out and "--auth" in err and "private-value" not in err
@@ -351,7 +392,7 @@ def test_fully_expired_session_prompts_for_auth(monkeypatch, transport, capsys):
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_recovery_with_opt_in(monkeypatch, transport, expired):
+def test_recovery_with_saved_npsso(monkeypatch, transport, expired):
     path = seed(access=-60, refresh=-30 if expired else 300, remember=True)
     post = RequestBuilder.post
 
@@ -408,7 +449,7 @@ def test_wrong_account_after_refresh_preserves_file(transport):
     assert path.read_bytes() == before
 
 
-def test_expired_session_without_opt_in(capsys):
+def test_expired_legacy_session_without_npsso(capsys):
     path = seed(access=-120, refresh=-60)
     assert cli.main(["--me"]) == 1
     assert "--auth" in capsys.readouterr().err
@@ -434,11 +475,10 @@ def test_reauth_failure_keeps_previous_file(monkeypatch, transport):
     assert path.read_bytes() == before
 
 
-def test_invalid_cache_ignored_for_offline_and_one_shot(monkeypatch, transport):
+def test_one_shot_ignores_invalid_cache(monkeypatch, transport):
     path = seed()
     path.write_bytes(b"invalid")
     assert cli.main(["--me"]) == 1
-    assert cli.main(["--hex", "10"]) == 0
     monkeypatch.setattr(cli, "masked_input", lambda prompt: COOKIE)
     assert cli.main(["--no-session", "--me"]) == 0
     assert path.read_bytes() == b"invalid"

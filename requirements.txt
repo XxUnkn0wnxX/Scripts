@@ -13,7 +13,7 @@ PyYAML>=6.0.2
 # VPN route helper
 dnspython>=2.6.1
 
-# PSN account ID lookups (offline conversions use the standard library)
+# PSN account ID lookups
 PSNAWP==3.0.3
 pywin32>=311; sys_platform == "win32"
 

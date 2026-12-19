@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Get Chiaki Base64 and PS4 save hex from a PSN username or account ID."""
+"""Show a PSN account ID as PS4 save hex, decimal and Chiaki Base64."""
 
 from __future__ import annotations
 
 import argparse
 import base64
-import binascii
 import json
 import logging
 import re
+import subprocess
 import sys
 import time
 import webbrowser
@@ -20,22 +20,6 @@ def decimal_id(value: str) -> int:
     if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 1 << 64:
         raise ValueError("Expected an unsigned 64-bit decimal account ID.")
     return int(value)
-
-
-def hex_id(value: str) -> int:
-    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,16}", value):
-        raise ValueError("Expected 1 to 16 hexadecimal digits, optionally prefixed with 0x.")
-    return int(value, 16)
-
-
-def base64_id(value: str) -> int:
-    try:
-        raw = base64.b64decode(value, validate=True)
-    except (binascii.Error, ValueError):
-        raw = b""
-    if len(raw) != 8 or base64.b64encode(raw).decode("ascii") != value:
-        raise ValueError("Expected a 12-character, padded Chiaki Base64 account ID.")
-    return int.from_bytes(raw, "little")
 
 
 def masked_input(prompt: str) -> str:
@@ -92,13 +76,47 @@ def read_npsso(value: str | None = None) -> str:
     return token
 
 
+def copy_link(url: str) -> bool:
+    """Best-effort fallback for the public browser links only."""
+    if sys.platform == "darwin":
+        commands = [["/usr/bin/pbcopy"]]
+    elif sys.platform == "win32":
+        commands = [["clip.exe"]]
+    elif sys.platform.startswith("linux"):
+        commands = [
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+        ]
+    else:
+        return False
+
+    for command in commands:
+        try:
+            subprocess.run(
+                command,
+                input=url.encode("ascii"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=True,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
 def open_page(url: str) -> None:
     print("If your browser doesn’t open, open this link manually.", file=sys.stderr)
     print(f"{url}\n", file=sys.stderr, flush=True)
     try:
-        webbrowser.open(url, new=2)
-    except (OSError, webbrowser.Error):
-        pass  # The printed URL also works over SSH and on headless systems.
+        if webbrowser.open(url, new=2):
+            return
+    except (OSError, webbrowser.Error, subprocess.SubprocessError):
+        pass
+    if copy_link(url):
+        print("Link copied to the clipboard.", file=sys.stderr, flush=True)
 
 
 def browser_login(*, signed_in: bool) -> str:
@@ -153,7 +171,6 @@ def lookup(
     *,
     auth=False,
     signed_in=False,
-    remember=False,
     no_session=False,
     cookies: Path | None = None,
 ) -> int:
@@ -186,7 +203,7 @@ def lookup(
     logger.disabled = True
     try:
         one_shot = no_session or (cookies is not None and not auth)
-        with nullcontext(None) if one_shot else locked_session(create=auth) as path:
+        with nullcontext(None) if one_shot else locked_session(create=True) as path:
             saved = None if auth else load_session(path)
             if saved is None:
                 if cookies is not None:
@@ -196,27 +213,19 @@ def lookup(
                 elif auth:
                     token = browser_login(signed_in=signed_in)
                 else:
-                    if not no_session:
-                        print(
-                            "No saved PSN session. Run --auth to sign in and save one.",
-                            file=sys.stderr,
-                        )
-                    print(
-                        f"For this lookup only, paste the response from {SESSION_URL}",
-                        file=sys.stderr,
-                    )
+                    if not one_shot:
+                        print("No saved PSN session. Sign in once to save it.", file=sys.stderr)
+                    print(f"Paste the response from {SESSION_URL}", file=sys.stderr)
                     token = read_npsso()
                 client = make_client(token)
-                account = get_account(client, online_id)
-                if auth:
-                    save_session(
-                        path,
-                        account,
-                        client.authenticator.token_response,
-                        token if remember else None,
-                    )
-                    print("PSN session saved.", file=sys.stderr)
-                return account
+                if one_shot:
+                    return get_account(client, online_id)
+
+                # The saved account is always the owner, even on a first lookup of another player.
+                owner = get_account(client, None)
+                save_session(path, owner, client.authenticator.token_response, token)
+                print("PSN session saved.", file=sys.stderr)
+                return owner if online_id is None else get_account(client, online_id)
 
             # PSNAWP 3.0.3 checks access expiry before every request. It can rotate
             # the refresh token even when the subsequent profile lookup fails.
@@ -258,7 +267,6 @@ def lookup(
 
             if not cookie:
                 raise SessionError("The saved session expired or was rejected. Run --auth again.")
-            # Only a user who opted in can recover after refresh credentials expire.
             client = make_client(cookie)
             account = get_account(client, None)
             if account != owner:
@@ -283,6 +291,8 @@ def lookup(
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    from psn_session import valid_npsso
+
     parser = argparse.ArgumentParser(
         description=__doc__, usage="%(prog)s ACTION [options]", allow_abbrev=False
     )
@@ -290,21 +300,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     source.add_argument(
         "--auth", action="store_true", help="sign in, save the session and print your IDs"
     )
+    source.add_argument(
+        "--npsso", action="store_true", help="already signed in? Open Sony’s NPSSO page"
+    )
     source.add_argument("--logout", action="store_true", help="delete the local session")
     source.add_argument("--me", action="store_true", help="look up your own account")
-    source.add_argument(
-        "--online-id",
-        "--username",
-        "-u",
-        metavar="NAME",
-        help="look up a PSN username",
-    )
-    source.add_argument(
-        "--decimal", metavar="ID", type=decimal_id, help="decimal account ID (offline)"
-    )
-    source.add_argument("--hex", metavar="ID", type=hex_id, help="PS4 save hex ID (offline)")
-    source.add_argument("--base64", metavar="ID", type=base64_id, help="Chiaki Base64 ID (offline)")
-    parser.add_argument("--only", choices=("base64", "hex"), help="print one unlabelled value")
+    source.add_argument("--user", "-u", metavar="NAME", help="look up a PSN username")
     parser.add_argument(
         "--cookies",
         type=Path,
@@ -312,81 +313,67 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="save a Netscape/JSON login, or use once with -u/--me",
     )
     parser.add_argument(
-        "--signed-in",
-        action="store_true",
-        help="with --auth, open Sony’s JSON page directly",
-    )
-    parser.add_argument(
-        "--remember-npsso",
-        action="store_true",
-        help="also save the NPSSO for session recovery",
-    )
-    parser.add_argument(
         "--no-session",
         action="store_true",
         help="skip the saved session for this lookup",
     )
+    # Avoid repeating a misplaced credential in argparse's error output.
+    argv = sys.argv[1:] if argv is None else argv
+    for index, arg in enumerate(argv):
+        if arg.startswith("--npsso=") or (
+            arg == "--npsso"
+            and index + 1 < len(argv)
+            and (not argv[index + 1].startswith("-") or valid_npsso(argv[index + 1]))
+        ):
+            parser.error("--npsso takes no value. Paste the response at the masked prompt.")
     args = parser.parse_args(argv)
 
-    offline = any(value is not None for value in (args.decimal, args.hex, args.base64))
+    is_lookup = args.me or args.user is not None
     if args.cookies is not None:
-        if offline or args.logout or args.signed_in:
-            parser.error(
-                "--cookies cannot be combined with offline conversion, --logout or --signed-in"
-            )
-        args.auth = not (args.me or args.online_id is not None)
-    elif not (args.auth or args.logout or args.me or args.online_id is not None or offline):
-        parser.error("choose an action. Try --auth to sign in or --help for all options")
-    if args.remember_npsso and not args.auth:
-        parser.error("--remember-npsso requires a sign-in with --auth or --cookies FILE")
-    if args.signed_in and not args.auth:
-        parser.error("--signed-in requires --auth")
-    if args.no_session and not (args.me or args.online_id is not None):
-        parser.error("--no-session requires --me or --online-id")
-    if args.logout and args.only:
-        parser.error("--logout has no ID output")
+        if args.logout or args.npsso:
+            parser.error("--cookies cannot be combined with --logout or --npsso")
+        args.auth = not is_lookup
+    elif args.npsso:
+        args.auth = True
+    elif not (args.auth or args.logout or is_lookup):
+        parser.error("choose --auth, --npsso, --cookies FILE, --me, --user NAME or --logout")
+    if args.no_session and not is_lookup:
+        parser.error("--no-session requires --me or --user")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.auth or args.logout or args.me or args.online_id is not None:
-        try:
-            if args.logout:
-                from psn_session import locked_session
+    try:
+        if args.logout:
+            from psn_session import locked_session
 
-                with locked_session() as path:
-                    if path is not None:
-                        path.unlink(missing_ok=True)
-                print("Local PSN session cleared.", file=sys.stderr)
-                return 0
-            account = lookup(
-                args.online_id,
-                auth=args.auth,
-                signed_in=args.signed_in,
-                remember=args.remember_npsso,
-                cookies=args.cookies,
-                no_session=args.no_session,
-            )
-        except OSError:
-            print("Error: Unable to access the local PSN session.", file=sys.stderr)
-            return 1
-        except (ValueError, RuntimeError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        except KeyboardInterrupt:
-            print("\nLookup cancelled.", file=sys.stderr)
-            return 130
-    else:
-        account = next(n for n in (args.decimal, args.hex, args.base64) if n is not None)
+            with locked_session() as path:
+                if path is not None:
+                    path.unlink(missing_ok=True)
+            print("Local PSN session cleared.", file=sys.stderr)
+            return 0
+        account = lookup(
+            args.user,
+            auth=args.auth,
+            signed_in=args.npsso,
+            cookies=args.cookies,
+            no_session=args.no_session,
+        )
+    except OSError:
+        print("Error: Unable to access the local PSN session.", file=sys.stderr)
+        return 1
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nLookup cancelled.", file=sys.stderr)
+        return 130
 
     encoded = base64.b64encode(account.to_bytes(8, "little")).decode("ascii")
-    hexadecimal = f"{account:016x}"
-    if args.only:
-        print(encoded if args.only == "base64" else hexadecimal)
-    else:
-        print(f"Chiaki Base64  {encoded}")
-        print(f"PS4 save hex   {hexadecimal}")
+    print(f"Hex (Saves): {account:016x}")
+    print(f"Decimal (PSN Account ID): {account}")
+    print(f"Base64 (Chiaki): {encoded}")
     return 0
 
 

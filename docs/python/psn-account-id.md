@@ -4,30 +4,21 @@
 
 ↩️ [Back to repository README](../../README.md)
 
-[`psn_account_id.py`](../../python/psn_account_id.py) looks up a PSN username or converts an account number you already have. Paste **Chiaki Base64** into Chiaki’s **PSN Account-ID** field. Use **PS4 save hex** for the 16-digit save folder ID.
+[`psn_account_id.py`](../../python/psn_account_id.py) looks up your account or another player’s PSN Online ID. Every successful lookup prints the same account number in three formats.
 
 ```text
-Chiaki Base64  782riWdFIwE=
-PS4 save hex   0123456789abcdef
+Hex (Saves): 0123456789abcdef
+Decimal (PSN Account ID): 81985529216486895
+Base64 (Chiaki): 782riWdFIwE=
 ```
 
-## Basic Usage
+Use **Hex** for a PS4 save folder, **Decimal** for the numeric ID Sony returns, and **Base64** for Chiaki’s **PSN Account-ID** field.
 
-**Already have an ID?** Convert it offline with Python alone. All three examples produce the sample output above. Run commands from the repository root.
-
-```bash
-python3 python/psn_account_id.py --hex 0123456789abcdef
-python3 python/psn_account_id.py --decimal 81985529216486895
-python3 python/psn_account_id.py --base64 782riWdFIwE=
-```
-
-Use `--hex` for save folder names even when they contain only digits. [Chiaki encodes the account number](https://github.com/chiaki-ng/chiaki-ng/blob/main/scripts/psn-account-id.py) as eight little-endian bytes. Hex output keeps leading zeros.
-
-## Setup for Online Lookups
+## Setup
 
 Sign in with **your own account** to look up yourself or another player. [PSNAWP](https://pypi.org/project/psnawp/3.0.3/) is an unofficial Python library that contacts Sony directly. Avoid bulk lookups.
 
-Use Python 3.10 or later. Skip the first command if `.venv` already exists.
+Run these commands from the repository root with Python 3.10 or later. Skip the first command if `.venv` already exists.
 
 **macOS and Linux**
 
@@ -47,7 +38,7 @@ For the examples below, Windows users can replace `.venv/bin/python` with `.\.ve
 
 ## Sign In
 
-Choose either method. Both verify your account, save a session and print your IDs.
+Signing in verifies your account, saves the session and NPSSO automatically, and prints all three formats.
 
 ### Browser
 
@@ -55,11 +46,21 @@ Choose either method. Both verify your account, save a session and print your ID
 .venv/bin/python python/psn_account_id.py --auth
 ```
 
-1. Sign in at [PlayStation Account Management](https://www.playstation.com/acct/management) and complete any verification.
-2. Press **Enter** in the terminal to open [Sony’s session page](https://ca.account.sony.com/api/v1/ssocookie). The script prints and opens both links in your default browser. Use the same browser profile for both.
-3. Paste the **whole JSON response** or the **64-character NPSSO** at the masked prompt and press **Enter**. You’ll see stars, then a confirmation such as `****A7b2`. The script extracts only `npsso`. No redirect URL is needed.
+Sign in at [PlayStation Account Management](https://www.playstation.com/acct/management), complete any verification and press **Enter** in the terminal to open [Sony’s session page](https://ca.account.sony.com/api/v1/ssocookie).
 
-Already signed in? Add `--signed-in` to open the JSON page directly.
+**Already signed in?** Run this shortcut to open the session page directly.
+
+```bash
+.venv/bin/python python/psn_account_id.py --npsso
+```
+
+**Clipboard fallback**
+
+`--auth` and `--npsso` always print each URL. If your browser fails to launch, the script tries to copy the public link and confirms when it succeeds. Use the printed URL if copying fails. Open both pages in the same browser profile.
+
+The script uses `pbcopy` on macOS, `clip.exe` on Windows, or `wl-copy`, `xclip` or `xsel` on Linux. It never copies cookies, tokens or account IDs.
+
+Paste the **whole JSON response** or the **64-character NPSSO** at the masked prompt and press **Enter**. You’ll see stars, then a confirmation such as `****A7b2`. The script extracts only `npsso`. No redirect URL is needed.
 
 ### Cookie File
 
@@ -78,25 +79,23 @@ Relative paths start in your current directory. In Bash or Zsh, you can also use
 
 ```bash
 .venv/bin/python python/psn_account_id.py --me
-.venv/bin/python python/psn_account_id.py --username ExamplePlayer
-.venv/bin/python python/psn_account_id.py -u ExamplePlayer --only base64
+.venv/bin/python python/psn_account_id.py --user ExamplePlayer
 ```
 
-Replace `ExamplePlayer` with the current PSN Online ID. Without a saved session, a lookup prompts once for Sony’s JSON or NPSSO.
+Replace `ExamplePlayer` with the current PSN Online ID. You can shorten `--user` to `-u`. If you skipped sign-in, the first lookup prompts for Sony’s JSON or NPSSO and saves your own session.
 
 ## Arguments
 
 <table>
   <thead><tr><th>Argument</th><th>Effect</th></tr></thead>
   <tbody>
-    <tr><td><nobr><code>--auth</code></nobr></td><td>Sign in through the browser. Add <code>--signed-in</code> to skip the login page.</td></tr>
+    <tr><td><nobr><code>--auth</code></nobr></td><td>Sign in through the browser and save the session.</td></tr>
+    <tr><td><nobr><code>--npsso</code></nobr></td><td>Open Sony’s session page if already signed in. Paste the response at the prompt.</td></tr>
     <tr><td><nobr><code>--cookies FILE</code></nobr></td><td>Sign in from an export. With <code>--me</code> or <code>-u</code>, use it once and leave the saved session alone.</td></tr>
-    <tr><td><nobr><code>--remember-npsso</code></nobr></td><td>Also save the NPSSO during sign-in for an extra recovery attempt.</td></tr>
     <tr><td><nobr><code>--me</code></nobr></td><td>Look up your own account.</td></tr>
-    <tr><td><nobr><code>-u NAME</code></nobr></td><td>Look up a player. Also accepts <code>--username</code> and <code>--online-id</code>.</td></tr>
-    <tr><td><nobr><code>--no-session</code></nobr></td><td>Skip saved credentials for one lookup.</td></tr>
+    <tr><td><nobr><code>--user NAME</code>, <code>-u NAME</code></nobr></td><td>Look up a player by Online ID.</td></tr>
+    <tr><td><nobr><code>--no-session</code></nobr></td><td>Look up a player without reading or saving a session.</td></tr>
     <tr><td><nobr><code>--logout</code></nobr></td><td>Remove the local session. Your browser stays signed in.</td></tr>
-    <tr><td><nobr><code>--only FORMAT</code></nobr></td><td>Print just <code>base64</code> or <code>hex</code> to standard output.</td></tr>
   </tbody>
 </table>
 
@@ -104,10 +103,10 @@ Replace `ExamplePlayer` with the current PSN Online ID. Without a saved session,
 
 The script creates [Git-ignored](../../.gitignore) `.psn-auth/` in the repository root on sign-in. A successful sign-in replaces the previous account. [Session storage](../../python/psn_session.py) uses an owner-only plaintext `session.json` on macOS and Linux, or a [Windows-protected](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) `session.dat` on Windows.
 
-Lookups renew tokens as needed. If the refresh token expires or Sony rejects it, the script tries the saved NPSSO once if you enabled `--remember-npsso`. If Sony rejects it too, run `--auth` again.
+Lookups renew tokens as needed. If the refresh token expires or Sony rejects it, the script tries the saved NPSSO once. If Sony rejects that too, run `--auth` again.
 
 ## Troubleshooting
 
 - **Invalid cookies** — Sign in again and export fresh Sony cookies. A PlayStation-only export may omit Sony’s account cookies.
 - **No NPSSO in the response** — Reload the session page in the browser profile you signed in with.
-- **Rate limited** — Wait before retrying. If you know the account number, offline conversion is always available.
+- **Rate limited** — Wait before retrying.
