@@ -31,6 +31,8 @@ OWNER_OUTPUT = (
 PLAYER_OUTPUT = (
     "Hex (Saves): 0000000000000010\nDecimal (PSN Account ID): 16\nBase64 (Chiaki): EAAAAAAAAAA=\n"
 )
+SIGN_IN_HINT = "Sign in again with --auth, --npsso or --cookies FILE."
+RENEWAL_NOTICE = "Renewing PSN token…\n"
 
 
 def response(data):
@@ -141,16 +143,38 @@ def test_netscape_sign_in_and_sony_scope(
     assert record["account_id"] == OWNER
     assert record["npsso"] == COOKIE
     out, err = capsys.readouterr()
-    assert out == OWNER_OUTPUT
+    assert not out and err == "PSN session updated.\n"
     assert "private-value" not in out + err + str(record) and COOKIE not in out + err
 
 
+@pytest.mark.parametrize("method", ["--auth", "--npsso", "--cookies"])
+def test_sign_in_prints_ids_only_without_a_saved_session(
+    method, exported, cookie_endpoint, transport, monkeypatch, capsys
+):
+    args = [method, str(exported)] if method == "--cookies" else [method]
+    monkeypatch.setattr(cli, "browser_login", lambda **kwargs: COOKIE)
+    path = seed(access=-60, refresh=-30)
+    assert cli.main(args) == 0
+    assert capsys.readouterr() == ("", "PSN session updated.\n")
+    assert store.load_session(path)["tokens"]["refresh_token"] == "next-refresh"
+
+    assert cli.main(["--me"]) == 0
+    assert capsys.readouterr() == (OWNER_OUTPUT, "")
+    assert cli.main(["--logout"]) == 0
+    assert capsys.readouterr().out == ""
+    assert cli.main(args) == 0
+    assert capsys.readouterr() == (OWNER_OUTPUT, "PSN session saved.\n")
+
+
 @pytest.mark.parametrize("lookup", [["--me"], ["--user", "Player_1"]])
-def test_cookie_lookup_skips_stored_session_and_lock(exported, cookie_endpoint, transport, lookup):
+def test_cookie_lookup_skips_stored_session_and_lock(
+    exported, cookie_endpoint, transport, lookup, capsys
+):
     path = seed(owner=42)
     before = path.read_bytes()
     with store.locked_session():
         assert cli.main(["--cookies", str(exported), *lookup]) == 0
+    assert capsys.readouterr().out == (OWNER_OUTPUT if lookup == ["--me"] else PLAYER_OUTPUT)
     assert transport == ["authorize", "authorization_code", "profile"]
     assert path.read_bytes() == before
 
@@ -284,6 +308,7 @@ def test_npsso_prints_and_opens_only_session_page(monkeypatch, capsys, transport
     assert cli.main(["--npsso"]) == 0
     browser.assert_called_once_with("https://ca.account.sony.com/api/v1/ssocookie", new=2)
     out, err = capsys.readouterr()
+    assert out == OWNER_OUTPUT
     assert (
         "If your browser doesn’t open, open this link manually.\nhttps://ca.account.sony.com/api/v1/ssocookie\n"
         in err
@@ -352,13 +377,15 @@ def test_rotated_token_survives_failed_lookup(monkeypatch, transport, capsys, er
     assert transport == ["refresh_token", "profile"]
 
 
-def test_early_unauthorized_refreshes_only_once(monkeypatch, transport):
+def test_early_unauthorized_refreshes_only_once(monkeypatch, transport, capsys):
     seed()
     request = Mock(side_effect=PSNAWPUnauthorizedError("expired"))
     monkeypatch.setattr(RequestBuilder, "get", request)
     assert cli.main(["--me"]) == 1
     assert request.call_count == 2
     assert transport == ["refresh_token"]
+    out, err = capsys.readouterr()
+    assert not out and err.count(RENEWAL_NOTICE) == 1 and SIGN_IN_HINT in err
 
 
 def test_early_rejection_recovers_without_login(monkeypatch, transport, capsys):
@@ -370,29 +397,80 @@ def test_early_rejection_recovers_without_login(monkeypatch, transport, capsys):
     assert cli.main(["--me"]) == 0
     assert transport == ["refresh_token"] and request.call_count == 2
     assert store.load_session(path)["tokens"]["refresh_token"] == "next-refresh"
-    assert capsys.readouterr().err == ""
+    assert capsys.readouterr() == (OWNER_OUTPUT, RENEWAL_NOTICE)
 
 
-def test_usable_access_token_outlives_refresh(transport):
-    seed(refresh=-30)
+def test_usable_access_token_outlives_refresh(transport, capsys):
+    seed(refresh=-30, remember=True)
     assert cli.main(["--me"]) == 0
+    assert capsys.readouterr() == (OWNER_OUTPUT, "")
     assert transport == ["profile"]
 
 
-def test_fully_expired_session_prompts_for_auth(monkeypatch, transport, capsys):
-    path = seed(access=-60, refresh=-30, remember=True)
+@pytest.mark.parametrize("error", [PSNAWPNotFoundError, PSNAWPTooManyRequestsError, OSError])
+def test_profile_failure_does_not_trigger_renewal(error, monkeypatch, transport, capsys):
+    path = seed(remember=True)
     before = path.read_bytes()
-    request = Mock(side_effect=PSNAWPUnauthorizedError("private-value"))
+    request = Mock(side_effect=error("private"))
     monkeypatch.setattr(RequestBuilder, "get", request)
     assert cli.main(["--user", "Player_1"]) == 1
     out, err = capsys.readouterr()
-    assert request.call_count == 1
-    assert not out and "--auth" in err and "private-value" not in err
+    assert request.call_count == 1 and transport == []
+    assert not out and RENEWAL_NOTICE not in err and SIGN_IN_HINT not in err
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    "args,output",
+    [(["--me"], OWNER_OUTPUT), (["--user", "Player_1"], PLAYER_OUTPUT)],
+    ids=["me", "user"],
+)
+def test_expired_access_renews_before_lookup(args, output, transport, capsys):
+    path = seed(access=-60, remember=True)
+    assert cli.main(args) == 0
+    assert capsys.readouterr() == (output, RENEWAL_NOTICE)
+    assert transport == ["refresh_token", "profile"]
+    saved = store.load_session(path)
+    assert saved["tokens"]["refresh_token"] == "next-refresh"
+    assert saved["account_id"] == OWNER and saved["npsso"] == COOKIE
+    assert cli.main(args) == 0
+    assert capsys.readouterr() == (output, "")
+    assert transport == ["refresh_token", "profile", "profile"]
+
+
+@pytest.mark.parametrize("args", [["--me"], ["--user", "Player_1"]])
+@pytest.mark.parametrize("error", [PSNAWPUnauthorizedError, PSNAWPBadRequestError])
+def test_fully_expired_session_prompts_for_auth(args, error, monkeypatch, transport, capsys):
+    path = seed(access=-60, refresh=-30, remember=True)
+    before = path.read_bytes()
+    request = Mock(side_effect=error("private-value"))
+    monkeypatch.setattr(RequestBuilder, "get", request)
+    assert cli.main(args) == 1
+    out, err = capsys.readouterr()
+    assert request.call_count == 1
+    assert not out and SIGN_IN_HINT in err and "private-value" not in err
+    assert err.count(RENEWAL_NOTICE) == 1
+    assert path.read_bytes() == before
+
+
+def test_profile_error_after_npsso_exchange_does_not_request_login(monkeypatch, transport, capsys):
+    seed(access=-60, refresh=-30, remember=True)
+    get = RequestBuilder.get
+
+    def reject_profile(self, **kwargs):
+        if "Authorization" in kwargs["headers"]:
+            raise PSNAWPBadRequestError("private")
+        return get(self, **kwargs)
+
+    monkeypatch.setattr(RequestBuilder, "get", reject_profile)
+    assert cli.main(["--me"]) == 1
+    out, err = capsys.readouterr()
+    assert transport == ["authorize", "authorization_code"]
+    assert not out and err.count(RENEWAL_NOTICE) == 1 and SIGN_IN_HINT not in err
+
+
 @pytest.mark.parametrize("expired", [False, True])
-def test_recovery_with_saved_npsso(monkeypatch, transport, expired):
+def test_recovery_with_saved_npsso(monkeypatch, transport, expired, capsys):
     path = seed(access=-60, refresh=-30 if expired else 300, remember=True)
     post = RequestBuilder.post
 
@@ -403,6 +481,7 @@ def test_recovery_with_saved_npsso(monkeypatch, transport, expired):
 
     monkeypatch.setattr(RequestBuilder, "post", reject_old)
     assert cli.main(["-u", "Player_1"]) == 0
+    assert capsys.readouterr() == (PLAYER_OUTPUT, RENEWAL_NOTICE)
     assert transport == ["authorize", "authorization_code", "profile", "profile"]
     assert store.load_session(path)["npsso"] == COOKIE
 
@@ -427,11 +506,13 @@ def test_oauth_string_error_on_refresh(monkeypatch, transport, remember, capsys)
     assert cli.main(["--me"]) == (0 if remember else 1)
     out, err = capsys.readouterr()
     assert send.call_count == 1 and "private-value" not in out + err
+    assert err.count(RENEWAL_NOTICE) == 1
     if remember:
+        assert (out, err) == (OWNER_OUTPUT, RENEWAL_NOTICE)
         assert transport == ["authorize", "authorization_code", "profile"]
         assert store.load_session(path)["tokens"]["access_token"] == "next-access"
     else:
-        assert "--auth" in err and not transport and not out
+        assert SIGN_IN_HINT in err and not transport and not out
 
 
 def test_wrong_account_recovery_preserves_file(transport):
@@ -452,7 +533,8 @@ def test_wrong_account_after_refresh_preserves_file(transport):
 def test_expired_legacy_session_without_npsso(capsys):
     path = seed(access=-120, refresh=-60)
     assert cli.main(["--me"]) == 1
-    assert "--auth" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert not out and SIGN_IN_HINT in err and RENEWAL_NOTICE not in err
     assert path.is_file()
 
 

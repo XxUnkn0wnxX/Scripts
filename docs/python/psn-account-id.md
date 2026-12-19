@@ -38,7 +38,7 @@ For the examples below, Windows users can replace `.venv/bin/python` with `.\.ve
 
 ## Sign In
 
-Signing in verifies your account, saves the session and NPSSO automatically, and prints all three formats.
+Signing in saves your session and NPSSO automatically. If there’s no saved session, you’ll also see your account ID in all three formats. Replacing a session with `--auth`, `--npsso` or `--cookies FILE` just confirms the update. Use `--me` or `--user NAME` to display the IDs again.
 
 ### Browser
 
@@ -86,10 +86,12 @@ Relative paths start in your current directory. In Bash or Zsh, you can also use
 
 ```bash
 .venv/bin/python python/psn_account_id.py --me
-.venv/bin/python python/psn_account_id.py --user ExamplePlayer
+.venv/bin/python python/psn_account_id.py --user "ExamplePlayer"
 ```
 
-Replace `ExamplePlayer` with the current PSN Online ID. You can shorten `--user` to `-u`. If you skipped sign-in, the first lookup prompts for Sony’s JSON or NPSSO and saves your own session.
+Use the current [PSN Online ID](https://manuals.playstation.net/document/en/store/signup.html) with 3–16 letters, digits, hyphens or underscores. Single or double quotes around the ID are optional. You can shorten `--user` to `-u`.
+
+If you skipped sign-in, the first lookup prompts for Sony’s JSON or NPSSO and saves your own session.
 
 ## Arguments
 
@@ -110,7 +112,9 @@ Replace `ExamplePlayer` with the current PSN Online ID. You can shorten `--user`
 
 The script creates [Git-ignored](../../.gitignore) `.psn-auth/` in the repository root on sign-in. A successful sign-in replaces the previous account. [Session storage](../../python/psn_session.py) uses an owner-only plaintext `session.json` on macOS and Linux, or a [Windows-protected](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) `session.dat` on Windows.
 
-Lookups renew tokens as needed. If the refresh token expires or Sony rejects it, the script tries the saved NPSSO once. If Sony rejects that too, run `--auth` again.
+`--me` and `--user` reuse the access token until it expires or Sony rejects it. You’ll see `Renewing PSN token…` once when renewal starts. If the refresh token expires or Sony rejects it, the script tries the saved NPSSO once.
+
+If prompted, sign in again with `--auth`, `--npsso` or `--cookies FILE`, then repeat the lookup.
 
 ## Troubleshooting
 

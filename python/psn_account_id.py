@@ -173,8 +173,16 @@ def lookup(
     signed_in=False,
     no_session=False,
     cookies: Path | None = None,
-) -> int:
-    from psn_session import SESSION_URL, SessionError, load_session, locked_session, save_session
+) -> int | None:
+    """Return the requested ID, or None when sign-in only replaced a session."""
+    from psn_session import (
+        SESSION_URL,
+        SessionError,
+        SignInRequired,
+        load_session,
+        locked_session,
+        save_session,
+    )
 
     if online_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]{3,16}", online_id):
         raise ValueError("Use a PSN Online ID of 3–16 letters, digits, underscores or hyphens.")
@@ -223,7 +231,11 @@ def lookup(
 
                 # The saved account is always the owner, even on a first lookup of another player.
                 owner = get_account(client, None)
+                replacing = auth and path.is_file()
                 save_session(path, owner, client.authenticator.token_response, token)
+                if replacing:
+                    print("PSN session updated.", file=sys.stderr)
+                    return None
                 print("PSN session saved.", file=sys.stderr)
                 return owner if online_id is None else get_account(client, online_id)
 
@@ -235,22 +247,26 @@ def lookup(
             handler.token_response = tokens.copy()
             cookie = saved.get("npsso")
             owner = saved["account_id"]
+            renewal_notice = "Renewing PSN token…"
+            refresh_attempted = False
             can_refresh = tokens["refresh_token_expires_at"] > time.time()
             if can_refresh or handler.access_token_expiration_time > time.time():
                 for attempt in range(2):
-                    expired = handler.access_token_expiration_time <= time.time()
+                    refresh_attempted = handler.access_token_expiration_time <= time.time()
+                    if refresh_attempted:
+                        print(renewal_notice, file=sys.stderr, flush=True)
                     prior = handler.token_response
                     wrong_owner = False
                     try:
                         account = get_account(client, online_id)
                         if online_id is None and account != owner:
                             wrong_owner = True
-                            raise SessionError("The saved account changed. Run --auth again.")
+                            raise SignInRequired("The saved account changed.")
                         return account
                     except rejected:
                         if (
                             not can_refresh
-                            or expired
+                            or refresh_attempted
                             or attempt
                             or handler.token_response is not prior
                         ):
@@ -258,7 +274,7 @@ def lookup(
                         # An otherwise valid access token was rejected early. Refresh once.
                         handler.token_response["access_token_expires_at"] = 0
                     except PSNAWPBadRequestError:
-                        if not expired or handler.token_response is not prior:
+                        if not refresh_attempted or handler.token_response is not prior:
                             raise
                         break
                     finally:
@@ -266,11 +282,19 @@ def lookup(
                             save_session(path, owner, handler.token_response, cookie)
 
             if not cookie:
-                raise SessionError("The saved session expired or was rejected. Run --auth again.")
+                raise SignInRequired("The saved session expired or was rejected.")
+            if not refresh_attempted:
+                print(renewal_notice, file=sys.stderr, flush=True)
             client = make_client(cookie)
-            account = get_account(client, None)
+            try:
+                account = get_account(client, None)
+            except PSNAWPBadRequestError:
+                # A bad profile request after a successful token exchange isn't a login failure.
+                if client.authenticator.token_response is not None:
+                    raise
+                raise SignInRequired("Could not renew the saved PSN session.") from None
             if account != owner:
-                raise SessionError("Recovery returned a different account. Run --auth again.")
+                raise SignInRequired("Recovery returned a different account.")
             save_session(path, owner, client.authenticator.token_response, cookie)
             return account if online_id is None else get_account(client, online_id)
     except SessionError:
@@ -278,7 +302,7 @@ def lookup(
     except rejected:
         if cookies is not None:
             raise RuntimeError("Invalid cookies. Sign in and export fresh Sony cookies.") from None
-        raise RuntimeError("Sony rejected the session. Run --auth with a fresh NPSSO.") from None
+        raise SignInRequired("Sony rejected the session.") from None
     except PSNAWPNotFoundError:
         raise RuntimeError("Sony could not find that account.") from None
     except PSNAWPTooManyRequestsError:
@@ -298,7 +322,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
-        "--auth", action="store_true", help="sign in, save the session and print your IDs"
+        "--auth", action="store_true", help="sign in and save or update the session"
     )
     source.add_argument(
         "--npsso", action="store_true", help="already signed in? Open Sony’s NPSSO page"
@@ -327,6 +351,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ):
             parser.error("--npsso takes no value. Paste the response at the masked prompt.")
     args = parser.parse_args(argv)
+    # Some launchers pass the surrounding quotes through to Python.
+    if args.user and args.user[0] in ('"', "'") and args.user[-1] == args.user[0]:
+        args.user = args.user[1:-1]
 
     is_lookup = args.me or args.user is not None
     if args.cookies is not None:
@@ -370,6 +397,8 @@ def main(argv: list[str] | None = None) -> int:
         print("\nLookup cancelled.", file=sys.stderr)
         return 130
 
+    if account is None:
+        return 0
     encoded = base64.b64encode(account.to_bytes(8, "little")).decode("ascii")
     print(f"Hex (Saves): {account:016x}")
     print(f"Decimal (PSN Account ID): {account}")

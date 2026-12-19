@@ -117,15 +117,25 @@ def fake_sony(monkeypatch, data):
 
 
 @pytest.mark.parametrize("option", ["--user", "-u"])
-def test_user_uses_exact_profile(option, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "quote,name",
+    [
+        ("", "player_1"),
+        ('"', "PlAyEr_1"),
+        ("'", "PLAYER_1"),
+        ("", "A_-"),
+        ('"', "Xx--__09Ab_-_9Zz"),
+    ],
+)
+def test_user_uses_exact_profile(option, quote, name, monkeypatch, capsys):
     req = fake_sony(
-        monkeypatch, {"profile": {"accountId": "81985529216486895", "onlineId": "Player_1"}}
+        monkeypatch, {"profile": {"accountId": "81985529216486895", "onlineId": name.swapcase()}}
     )
-    assert cli.main([option, "player_1", "--no-session"]) == 0
+    assert cli.main([option, f"{quote}{name}{quote}", "--no-session"]) == 0
     out, err = capsys.readouterr()
     assert out == EXPECTED and "ssocookie" in err
     assert req.call_count == 1
-    assert req.call_args.kwargs["url"].endswith("/player_1/profile2")
+    assert req.call_args.kwargs["url"].endswith(f"/{name}/profile2")
 
 
 def test_signed_in_account(monkeypatch, capsys):
@@ -189,8 +199,24 @@ def test_errors_hide_sensitive_details(error, hint, monkeypatch, capsys):
     assert "sensitive-response" not in err and "x" * 64 not in err
 
 
-def test_invalid_name_does_not_prompt(capsys):
-    assert cli.main(["-u", "not/an/id"]) == 1
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Ab",
+        "A" * 17,
+        "not/an/id",
+        '"Player_1',
+        'Player_1"',
+        "'Player_1\"",
+        '""',
+        '"not/an/id"',
+        "Play'er",
+        'Play"er',
+        "Play`er",
+    ],
+)
+def test_invalid_name_does_not_prompt(name, capsys):
+    assert cli.main(["-u", name]) == 1
     assert capsys.readouterr().out == ""
 
 

@@ -22,6 +22,11 @@ class SessionError(RuntimeError):
     """A safe message for the terminal. Never include stored values."""
 
 
+class SignInRequired(SessionError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"{reason} Sign in again with --auth, --npsso or --cookies FILE.")
+
+
 def valid_npsso(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{64}", value) is not None
 
@@ -120,7 +125,7 @@ def _windows_data(data: bytes, *, encrypt: bool) -> bytes:
 def token_fields(response: dict) -> dict:
     """Keep only values needed by PSNAWP's access-token and refresh paths."""
     if not isinstance(response, dict):
-        raise SessionError("Invalid PSN session data. Run --auth again.")
+        raise SignInRequired("Invalid PSN session data.")
     result = {}
     for name in ("access_token", "refresh_token"):
         value = response.get(name)
@@ -135,7 +140,7 @@ def token_fields(response: dict) -> dict:
             or type(expiry) not in (float, int)
             or not 0 < expiry < 1e12
         ):
-            raise SessionError("Invalid PSN session data. Run --auth again.")
+            raise SignInRequired("Invalid PSN session data.")
         result[name] = value
         result[name + "_expires_at"] = expiry
     return result
@@ -160,7 +165,7 @@ def load_session(path: Path | None) -> dict | None:
             raise ValueError
         return record
     except (ValueError, UnicodeError, RecursionError):
-        raise SessionError("Invalid PSN session file. Run --auth to replace it.") from None
+        raise SignInRequired("Invalid PSN session file.") from None
 
 
 def save_session(path: Path, account: int, tokens: dict, npsso: str | None = None) -> None:
