@@ -45,6 +45,7 @@ Repo layout:
 | --- | --- | --- |
 | [`yt-transcribe.py`](python/yt-transcribe.py) | Download YouTube captions and export them as text or DOCX. | [Docs](docs/python/yt-transcribe.md) |
 | [`pyconvert.py`](python/pyconvert.py) | Convert decimal and hex values between common numeric formats. | [Docs](docs/python/pyconvert.md) |
+| [`psn_account_id.py`](python/psn_account_id.py) | Convert a PSN account ID to Chiaki Base64 and PS4 save hex offline, or look up a username through Sony. | [Docs](docs/python/psn-account-id.md) |
 | [`MediaFire.py`](python/MediaFire.py) | Combine two MediaFire quickkeys into one shareable link. | [Docs](docs/python/mediafire.md) |
 | [`nord_ovpn_picker.py`](python/nord_ovpn_picker.py) | Browse and download NordVPN OpenVPN configs. | [Docs](docs/python/nord-ovpn-picker.md) |
 | [`vpnroute.py`](python/vpnroute.py) | Turn domains or URLs into VPN route output. | [Docs](docs/python/vpnroute.md) |

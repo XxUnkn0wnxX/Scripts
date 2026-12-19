@@ -8,6 +8,10 @@
 *.m4v
 
 # Temporary folders and scratch files
+.DS_Store
+._*
+.AppleDouble
+__MACOSX/
 **/*_temp/
 .tmp/
 tmp/
@@ -16,6 +20,7 @@ Backup/
 
 # Local environment files
 .venv/
+.psn-auth/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
@@ -46,3 +51,5 @@ tests/*
 !tests/satisfactory_modeler/*.py
 !tests/jackett_bigsur/
 !tests/jackett_bigsur/*.py
+!tests/psn_account_id/
+!tests/psn_account_id/*.py

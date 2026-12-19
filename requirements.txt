@@ -2,14 +2,20 @@
 # Used by: nord_ovpn_picker.py, safari_bookmarks_export.py, vpnroute.py
 rich>=13.7.1
 
-# NordVPN OpenVPN picker
+# NordVPN OpenVPN picker and PSN account lookups
 prompt-toolkit>=3.0.48
-questionary>=2.0.1
 requests>=2.32.5
+
+# NordVPN OpenVPN picker
+questionary>=2.0.1
 PyYAML>=6.0.2
 
 # VPN route helper
 dnspython>=2.6.1
+
+# PSN account ID lookups (offline conversions use the standard library)
+PSNAWP==3.0.3
+pywin32>=311; sys_platform == "win32"
 
 # YouTube transcript helper
 youtube-transcript-api>=1.2.3
