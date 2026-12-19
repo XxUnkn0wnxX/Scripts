@@ -18,23 +18,25 @@ Use **Hex** for a PS4 save folder, **Decimal** for the numeric ID Sony returns, 
 
 Sign in with **your own account** to look up yourself or another player. [PSNAWP](https://pypi.org/project/psnawp/3.0.3/) is an unofficial Python library that contacts Sony directly. Avoid bulk lookups.
 
-Run these commands from the repository root with Python 3.10 or later. Skip the first command if `.venv` already exists.
+Run the commands for your platform from the repository root with Python 3.10 or later. If `.venv` already exists, start with the activation command on the second line.
 
 **macOS and Linux**
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
 **Windows PowerShell**
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-For the examples below, Windows users can replace `.venv/bin/python` with `.\.venv\Scripts\python.exe`.
+In a new terminal, activate `.venv` again before running the examples below.
 
 ## Sign In
 
@@ -43,7 +45,7 @@ Signing in saves your session and NPSSO automatically. If there’s no saved ses
 ### Browser
 
 ```bash
-.venv/bin/python python/psn_account_id.py --auth
+python python/psn_account_id.py --auth
 ```
 
 Sign in at [PlayStation Account Management](https://www.playstation.com/acct/management), complete any verification and press **Enter** in the terminal to open [Sony’s session page](https://ca.account.sony.com/api/v1/ssocookie).
@@ -51,7 +53,7 @@ Sign in at [PlayStation Account Management](https://www.playstation.com/acct/man
 **Already signed in?** Run this shortcut to open the session page directly.
 
 ```bash
-.venv/bin/python python/psn_account_id.py --npsso
+python python/psn_account_id.py --npsso
 ```
 
 **Clipboard fallback**
@@ -72,7 +74,7 @@ Sign in to PlayStation first. An export limited to `playstation.com` or `sonyent
 Save the export as [Netscape cookies.txt](https://curl.se/docs/http-cookies.html) or a JSON array.
 
 ```bash
-.venv/bin/python python/psn_account_id.py --cookies ".tmp/cookies.txt"
+python python/psn_account_id.py --cookies ".tmp/cookies.txt"
 ```
 
 The [importer](../../python/psn_cookies.py) sends only matching cookies to Sony’s session page and extracts the NPSSO automatically. The export stays unchanged.
@@ -85,8 +87,8 @@ Relative paths start in your current directory. In Bash or Zsh, you can also use
 ## Look Up a Player
 
 ```bash
-.venv/bin/python python/psn_account_id.py --me
-.venv/bin/python python/psn_account_id.py --user "ExamplePlayer"
+python python/psn_account_id.py --me
+python python/psn_account_id.py --user "ExamplePlayer"
 ```
 
 For names with quotes or symbols, run `--user` (or `-u`) without a name. Paste the exact text at the `PSN Online ID` prompt and press **Enter**. This keeps the name out of your shell command.
