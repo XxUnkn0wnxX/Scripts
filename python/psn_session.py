@@ -197,7 +197,7 @@ def save_session(path: Path, account: int, tokens: dict, npsso: str | None = Non
     record = {"account_id": account, "tokens": token_fields(tokens)}
     if npsso:
         record["npsso"] = npsso
-    data = json.dumps(record).encode()
+    data = (json.dumps(record, indent=2) + "\n").encode()
     if WINDOWS:
         data = _windows_data(data, encrypt=True)
     if len(data) > MAX_SIZE:

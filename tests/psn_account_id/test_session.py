@@ -652,6 +652,19 @@ def test_one_shot_ignores_invalid_cache(monkeypatch, transport):
     assert transport == ["authorize", "authorization_code", "profile"]
 
 
+def test_session_json_is_indented_and_compact_files_still_load():
+    path = seed(remember=True)
+    record = store.load_session(path)
+    data = path.read_bytes()
+    if store.WINDOWS:
+        data = store._windows_data(data, encrypt=False)
+    assert data == (json.dumps(record, indent=2) + "\n").encode()
+
+    compact = json.dumps(record).encode()
+    path.write_bytes(store._windows_data(compact, encrypt=True) if store.WINDOWS else compact)
+    assert store.load_session(path) == record
+
+
 def test_atomic_failure_does_not_clobber_session(monkeypatch):
     path = seed()
     before = path.read_bytes()
