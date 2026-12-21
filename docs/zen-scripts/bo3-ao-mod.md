@@ -1,12 +1,12 @@
-<a id="bo3-ao-mod-version-24c-zenmd"></a>
+<a id="bo3-ao-mod-version-24d-zenmd"></a>
 
-# 🎮 BO3 AO-Mod (Version 2.4c) [ZEN].md
+# 🎮 BO3 AO-Mod (Version 2.4d) [ZEN].md
 
 [← Back to the toolkit](../../README.md)
 
 This is the docs copy of the original BO3 AO-Mod guide for the Zen script:
 
-- Script: [`BO3 AO-Mod (Version 2.4c) [ZEN].gpc`](../../Zen%20Scripts/BO3%20AO-Mod%20%28Version%202.4c%29%20%5BZEN%5D.gpc)
+- Script: [`BO3 AO-Mod (Version 2.4d) [ZEN].gpc`](../../Zen%20Scripts/BO3%20AO-Mod%20%28Version%202.4d%29%20%5BZEN%5D.gpc)
 
 This doc describes how the mods work and how to use them based on the current Zen-ported script logic.
 
@@ -192,10 +192,10 @@ These are the bindings the script actually uses. Make sure your in-game layout m
 </details>
 
 ### ZMode D-PAD
-- **D-PAD DOWN double-tap: GobbleGum one-shot**
-  - Runs once per activation.
+- **D-PAD LEFT double-tap: GobbleGum one-shot**
+  - With ZMode on, tap D-pad Left twice within 400 ms. Keep L2, L1, R1 and Circle released.
   - Uses the script's default PS4 defines: Square + R1, then Triangle taps.
-  > ZMode TRUE only.
+  > **2.4d update** — This shortcut moved from D-pad Down to D-pad Left.
 
 ## What each mod does
 - Rapid Fire: runs while SHOOT is held.
@@ -251,7 +251,7 @@ These values are not toggleable in-game; change them in the script if needed.
 - ZAIM_HOLD_MS:
   - Hold time after D-PAD DOWN + double-tap R3 for ZAim toggle (ms).
 - DT_WINDOW:
-  - Double-tap window used by Auto Sprint and ZAim (ms).
+  - Double-tap window for Auto Sprint, ZAim, Akimbo and GobbleGum (default 400 ms).
 - AKIMBO_HOLD_MS:
   - Hold time after ADS + double-tap TouchPad for Akimbo toggle (ms).
 - INFNADE_TOGGLE_HOLD_MS:

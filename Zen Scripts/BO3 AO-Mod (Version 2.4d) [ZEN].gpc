@@ -31,6 +31,7 @@ Version 2.2: Zen port + preset split (ADS/L1), new rumble/LED indicators, cleanu
 Version 2.3: INF grenades toggle + EQUIPMENT tap, LEFT bind, documentation updates
 Version 2.4b: Cleanup legacy placeholders, ZMode/INFNade toggles, defaults updated
 Version 2.4c: Added ZMode-only GobbleGum one-shot on D-PAD DOWN double-tap, with Mrorion credit.
+Version 2.4d: Moved the ZMode GobbleGum double-tap from D-PAD DOWN to D-PAD LEFT.
 =============================================================================
 TOGGLES: (You MUST press the listed modifier button first before)
 Press ADS (aim down sights) (L2) in addition with any of the below:
@@ -62,7 +63,7 @@ Press D-PAD DOWN in addition with any of the below:
 - D-PAD DOWN + double-tap MELEE then hold 500ms = ZAim ON/OFF (ADS auto-tap).
 
 Optional:
-- D-PAD DOWN double-tap = GobbleGum one-shot when ZMode is TRUE.
+- D-PAD LEFT double-tap = GobbleGum one-shot when ZMode is TRUE.
 - LEFT (no modifiers) hold 500ms = INF grenades ON/OFF if INFNade = TRUE.
 - LEFT (no modifiers) tap = run EQUIPMENT once (only when INF loop is OFF).
 - TOUCHPAD hold 6000ms = INFNade master ON/OFF (double rumble; blocked when ZMode is TRUE).
@@ -215,7 +216,7 @@ int JitterMode                   = 0;     // 0 = disabled, 1 = normal jitter (pu
 // HLX Recharge Bypass
 // ---------------------------
 int HLXBypass                    = FALSE; // HLX recharge bypass toggle
-int GobbleGumTapPending          = 0;     // pending second tap for ZMode D-PAD DOWN double-tap
+int GobbleGumTapPending          = 0;     // pending second tap for ZMode D-PAD LEFT double-tap
 
 // ---------------------------
 // Turbo Melee
@@ -603,7 +604,7 @@ main {
         combo_run(DropScopeModeBlink);
     }
 
-    if(ZMode && event_press(DOWN) && !get_val(ADS) && !get_val(CROUCH) && !get_val(GRENADE) && !get_val(TACTICAL)) { // D-PAD DOWN double-tap
+    if(ZMode && event_press(LEFT) && !get_val(ADS) && !get_val(CROUCH) && !get_val(GRENADE) && !get_val(TACTICAL)) { // D-PAD LEFT double-tap
         if(!GobbleGumTapPending) {
             GobbleGumTapPending = 1;
             combo_run(GobbleGumTapWindow);
