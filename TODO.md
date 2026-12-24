@@ -2,7 +2,7 @@
 
 [← Back to the toolkit](README.md)
 
-**Browse:** [🛠️ Prowlarr](#prowlarr-big-sur-patch-and-update-script) · [📦 iOS packages](#ios-27-mobile-device-package-discovery) · [📥 Discord downloader](#cross-platform-discord-bundle-downloader)
+**Browse:** [🛠️ Prowlarr](#prowlarr-big-sur-patch-and-update-script) · [📦 iOS packages](#ios-27-mobile-device-package-discovery) · [📥 Discord downloader](#cross-platform-discord-bundle-downloader) · [🎵 Apple media sign-in](#apple-media-sign-in-recovery)
 
 ## Prowlarr Big Sur patch and update script
 
@@ -55,3 +55,15 @@ Status: **completed and published to both branches on 2026-11-15**. All 83 focus
 - Keep the tool download-only: no client installation or replacement, data cleanup, relaunch handling, module repair, OpenAsar or BetterDiscord injection, or `VersionLock` changes.
 
 This future Python tool's `--OS` option will select the Discord bundle platform. It is separate from the current macOS manager's numeric `--OS` filter for `LSMinimumSystemVersion`.
+
+## Apple media sign-in recovery
+
+<details>
+<summary>🎵 Planned — shared sign-in for Music, Apple TV and Podcasts on older Macs</summary>
+
+- [ ] Build a shareable Python utility that guides one native Apple sign-in and checks each affected app. See the [pending project plan](.plans/project-plans/todo/apple-media-sign-in-plan.md).
+  - Investigate a supported route that works independently of Podcasts, starting with Intel Macs on Big Sur.
+  - Keep [the manual Podcasts workaround](.plans/project-plans/todo/apple-media-sign-in-plan.md#current-workaround) available while that route remains unproven.
+  - Leave credentials with Apple and preserve libraries, downloads, Sync Library settings and existing accounts.
+
+</details>
