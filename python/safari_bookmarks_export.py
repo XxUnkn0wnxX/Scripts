@@ -12,7 +12,7 @@ import plistlib
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
@@ -79,7 +79,8 @@ def ensure_repo_venv_or_reexec(argv: Optional[Sequence[str]] = None) -> None:
         os.execv(str(repo_venv_python), [str(repo_venv_python), str(SCRIPT_PATH), *active_argv])
 
 
-ensure_repo_venv_or_reexec()
+if __name__ == "__main__":
+    ensure_repo_venv_or_reexec()
 
 
 from rich.console import Console
@@ -158,6 +159,9 @@ def get_title(item: dict[str, Any], fallback: str = "Untitled") -> str:
 
 def safari_timestamp_to_unix(value: Any) -> Optional[int]:
     if isinstance(value, datetime):
+        # plistlib returns UTC dates without timezone information by default.
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
         return int(value.timestamp())
     if isinstance(value, (int, float)):
         return int(value + SAFARI_EPOCH_OFFSET)
@@ -586,6 +590,8 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         raise CliError("No folders were selected for export.")
 
     output = args.output or default_output_path(export_targets)
+    if output.exists() and output.samefile(source_path):
+        raise CliError("The HTML output would overwrite the source plist. Choose a different --output path.")
     export_html(export_targets, output)
     if not searches:
         summarize_matches(export_targets)
