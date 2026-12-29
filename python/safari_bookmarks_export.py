@@ -10,9 +10,12 @@ import html
 import os
 import plistlib
 import re
+import shlex
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
@@ -83,41 +86,63 @@ if __name__ == "__main__":
     ensure_repo_venv_or_reexec()
 
 
-from rich.console import Console
-from rich.markup import escape as rich_escape
-from rich.table import Table
-from rich.tree import Tree
+try:
+    from rich import box
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+    from rich.theme import Theme
+    from rich.tree import Tree
+except ModuleNotFoundError as error:
+    raise SystemExit(
+        f"Missing dependency: {error.name}. From the repository root, run "
+        ".venv/bin/python -m pip install -r requirements.txt"
+    ) from error
 
 
-APP_NAME = "safari-bookmarks-export"
 DEFAULT_SOURCE = "$HOME/Library/Safari/Bookmarks.plist"
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR
 SAFARI_EPOCH_OFFSET = 978307200
 
-console = Console()
-error_console = Console(stderr=True)
+THEME = Theme({
+    "folder": "bold cyan",
+    "bookmark": "green",
+    "count": "bold magenta",
+    "match": "bold yellow",
+    "muted": "dim",
+    "accent": "cyan",
+    "success": "bold green",
+    "warning": "yellow",
+    "failure": "bold red",
+})
+
+
+def make_console(*, stderr: bool = False) -> Console:
+    stream = sys.stderr if stderr else sys.stdout
+    colour = stream.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+    return Console(
+        stderr=stderr, theme=THEME, color_system="auto" if colour else None,
+        highlight=False, markup=False, emoji=False,
+    )
+
+
+console = make_console()
+error_console = make_console(stderr=True)
 
 
 class CliError(RuntimeError):
     """Raised for user-visible CLI failures."""
 
 
-class HelpfulFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
-    def _get_help_string(self, action: argparse.Action) -> str:
-        help_text = action.help or ""
-        if "%(default)" in help_text:
-            return help_text
-        if action.default in (None, False) or action.default == argparse.SUPPRESS:
-            return help_text
-        if isinstance(action, argparse._StoreTrueAction):
-            return help_text
-        return f"{help_text} (default: %(default)s)"
+class SelectionError(CliError):
+    """The user can narrow or correct the requested folder selection."""
 
 
 @dataclass
 class BookmarkNode:
     title: str
-    path: tuple[str, ...]
+    path: tuple[str, ...] = ()
     url: Optional[str] = None
     added: Optional[int] = None
     children: list["BookmarkNode"] = field(default_factory=list)
@@ -126,21 +151,24 @@ class BookmarkNode:
     def is_folder(self) -> bool:
         return self.url is None
 
-    @property
+    @cached_property
     def bookmark_count(self) -> int:
         if not self.is_folder:
             return 1
         return sum(child.bookmark_count for child in self.children)
 
-    @property
-    def folder_count(self) -> int:
-        if not self.is_folder:
-            return 0
-        return 1 + sum(child.folder_count for child in self.children)
+    @cached_property
+    def subfolder_count(self) -> int:
+        return sum(1 + child.subfolder_count for child in self.children if child.is_folder)
 
     @property
     def display_path(self) -> str:
-        return " / ".join(self.path)
+        parts = (part.replace("\\", "\\\\").replace("/", "\\/") for part in self.path)
+        return " / ".join(parts) or self.title
+
+    @property
+    def label(self) -> str:
+        return self.path[-1] if self.path else self.title
 
 
 def get_title(item: dict[str, Any], fallback: str = "Untitled") -> str:
@@ -168,7 +196,7 @@ def safari_timestamp_to_unix(value: Any) -> Optional[int]:
     return None
 
 
-def parse_safari_item(item: dict[str, Any], path: tuple[str, ...]) -> Optional[BookmarkNode]:
+def parse_safari_item(item: dict[str, Any]) -> Optional[BookmarkNode]:
     item_type = item.get("WebBookmarkType")
     if item_type == "WebBookmarkTypeLeaf":
         url = item.get("URLString")
@@ -177,7 +205,6 @@ def parse_safari_item(item: dict[str, Any], path: tuple[str, ...]) -> Optional[B
         title = get_title(item, url)
         return BookmarkNode(
             title=title,
-            path=(*path, title),
             url=url,
             added=safari_timestamp_to_unix(item.get("WebBookmarkDateAdded")),
         )
@@ -185,15 +212,14 @@ def parse_safari_item(item: dict[str, Any], path: tuple[str, ...]) -> Optional[B
     children = item.get("Children")
     if item_type == "WebBookmarkTypeList" or isinstance(children, list):
         title = get_title(item, "Bookmarks")
-        node_path = (*path, title) if title != "Bookmarks" or path else (title,)
         parsed_children = [
             parsed
             for child in children or []
             if isinstance(child, dict)
-            for parsed in [parse_safari_item(child, node_path)]
+            for parsed in [parse_safari_item(child)]
             if parsed is not None
         ]
-        return BookmarkNode(title=title, path=node_path, children=parsed_children)
+        return BookmarkNode(title=title, children=parsed_children)
 
     return None
 
@@ -211,116 +237,83 @@ def load_bookmarks(source: Path) -> BookmarkNode:
     if not isinstance(plist, dict):
         raise CliError("Safari bookmarks plist did not contain the expected dictionary root.")
 
-    root = parse_safari_item(plist, ())
-    if root is None:
+    root = parse_safari_item(plist)
+    if root is None or not root.is_folder:
         raise CliError("Safari bookmarks plist did not contain a recognizable bookmark tree.")
+    assign_folder_paths(root)
     return root
 
 
-def iter_folders(node: BookmarkNode) -> Iterable[BookmarkNode]:
-    if node.is_folder:
-        yield node
-        for child in node.children:
-            yield from iter_folders(child)
-
-
-def iter_root_folders(root: BookmarkNode) -> Iterable[BookmarkNode]:
-    for child in root.children:
+def iter_folders(parent: BookmarkNode, *, recursive: bool = False) -> Iterable[BookmarkNode]:
+    for child in parent.children:
         if child.is_folder:
             yield child
+            if recursive:
+                yield from iter_folders(child, recursive=True)
 
 
-def normalize_name(value: str, case_sensitive: bool) -> str:
-    return value if case_sensitive else value.casefold()
+def assign_folder_paths(parent: BookmarkNode) -> None:
+    """Give duplicate siblings distinct paths without changing their exported titles."""
+    folders = list(iter_folders(parent))
+    names = Counter(folder.title.casefold() for folder in folders)
+    positions: Counter[str] = Counter()
+    for folder in folders:
+        key = folder.title.casefold()
+        label = folder.title
+        if names[key] > 1:
+            # Skip labels already used by real folders such as "Notes [1]".
+            while label.casefold() in names:
+                positions[key] += 1
+                label = f"{folder.title} [{positions[key]}]"
+        folder.path = (*parent.path, label)
+        assign_folder_paths(folder)
 
 
 def split_folder_path(query: str) -> list[str]:
-    parts = [part.strip() for part in query.split("/")]
-    if not all(parts):
-        raise CliError(f"Folder path has an empty segment: {query}")
+    parts = [""]
+    for token in re.split(r"(\\[\\/]|/)", query):
+        if token == "/":
+            parts.append("")
+        else:
+            parts[-1] += token[1:] if token in (r"\/", "\\\\") else token
     return parts
 
 
-def normalize_list_query(parts: Optional[Sequence[str]]) -> Optional[str]:
-    if parts is None or not parts:
-        return None
-    query = " ".join(parts).strip()
-    return query or None
-
-
-def child_folders(node: BookmarkNode) -> list[BookmarkNode]:
-    return [child for child in node.children if child.is_folder]
-
-
-def descendant_folders(node: BookmarkNode) -> list[BookmarkNode]:
-    descendants: list[BookmarkNode] = []
-    for child in child_folders(node):
-        descendants.append(child)
-        descendants.extend(descendant_folders(child))
-    return descendants
-
-
-def match_folder_level(folders: Sequence[BookmarkNode], query: str, *, case_sensitive: bool) -> list[BookmarkNode]:
-    normalized_query = normalize_name(query, case_sensitive)
-    exact_matches = [
-        folder for folder in folders if normalize_name(folder.title, case_sensitive) == normalized_query
-    ]
-    if exact_matches:
-        return exact_matches
-    return [
-        folder for folder in folders if normalized_query in normalize_name(folder.title, case_sensitive)
-    ]
-
-
-def match_folder_level_exact(folders: Sequence[BookmarkNode], query: str, *, case_sensitive: bool) -> list[BookmarkNode]:
-    normalized_query = normalize_name(query, case_sensitive)
-    return [
-        folder for folder in folders if normalize_name(folder.title, case_sensitive) == normalized_query
-    ]
-
-
-def resolve_exact_folder_path(root: BookmarkNode, query: str, *, case_sensitive: bool) -> BookmarkNode:
-    current_level = child_folders(root)
-    selected: Optional[BookmarkNode] = None
-
-    for part in split_folder_path(query):
-        matches = match_folder_level_exact(current_level, part, case_sensitive=case_sensitive)
+def resolve_exact_folder_path(root: BookmarkNode, query: str) -> BookmarkNode:
+    current = root
+    for segment in split_folder_path(query):
+        name = segment.strip()
+        if not name:
+            raise SelectionError(f"Empty folder name in {query!r}. Check the slashes in --list.")
+        matches = [f for f in iter_folders(current) if name.casefold() in (f.label.casefold(), f.title.casefold())]
         if not matches:
-            raise CliError(f"No exact folder match was found for path segment '{part}' in list query: {query}")
+            raise SelectionError(f"No folder named {name!r} under {current.display_path}. Check the exact --list path.")
         if len(matches) > 1:
-            summarize_matches(matches)
-            raise CliError(f"List query path segment matched multiple folders exactly: {part}")
-        selected = matches[0]
-        current_level = child_folders(selected)
-
-    if selected is None:
-        raise CliError(f"List query did not contain a usable folder path: {query}")
-    return selected
+            print_folders(matches, heading="Matched Folders", matches=True)
+            raise SelectionError(f"More than one folder named {name!r}. Choose a numbered --list path above.")
+        current = matches[0]
+    return current
 
 
-def resolve_target_folders(
-    search_root: BookmarkNode,
-    searches: Sequence[str],
-    *,
-    case_sensitive: bool,
-    include_nested: bool,
-) -> list[BookmarkNode]:
-    selected: list[BookmarkNode] = []
-    selected_ids: set[int] = set()
-    search_pool = descendant_folders(search_root) if include_nested else child_folders(search_root)
-
+def resolve_target_folders(root: BookmarkNode, searches: Sequence[str]) -> list[BookmarkNode]:
+    folders = list(iter_folders(root, recursive=True))
+    selected: dict[int, BookmarkNode] = {}
     for search in searches:
-        matches = match_folder_level(search_pool, search, case_sensitive=case_sensitive)
+        query = search.strip().casefold()
+        if not query:
+            raise SelectionError("Enter a folder name after --search.")
+        matches = [folder for folder in folders if query == folder.title.casefold()]
         if not matches:
-            raise CliError(f"No matching Safari bookmark folder was found for search: {search}")
-
+            matches = [folder for folder in folders if query in folder.title.casefold()]
+        if not matches:
+            raise SelectionError(
+                f"No matching folder for {search!r} under {root.display_path}. "
+                "Check the spelling or try a shorter name."
+            )
+        # A folder can match multiple queries. Distinct folders may have identical names.
         for folder in matches:
-            folder_id = id(folder)
-            if folder_id not in selected_ids:
-                selected.append(folder)
-                selected_ids.add(folder_id)
-
-    return selected
+            selected[id(folder)] = folder
+    return list(selected.values())
 
 
 def slugify(value: str) -> str:
@@ -336,17 +329,6 @@ def default_output_path(folders: Sequence[BookmarkNode]) -> Path:
         base_name = "selected-safari-bookmarks"
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     return DEFAULT_OUTPUT_DIR / f"{base_name}-{timestamp}.html"
-
-
-def dedupe_folders(folders: Iterable[BookmarkNode]) -> list[BookmarkNode]:
-    selected: list[BookmarkNode] = []
-    selected_ids: set[int] = set()
-    for folder in folders:
-        folder_id = id(folder)
-        if folder_id not in selected_ids:
-            selected.append(folder)
-            selected_ids.add(folder_id)
-    return selected
 
 
 def format_add_date(node: BookmarkNode) -> str:
@@ -381,221 +363,188 @@ def export_html(folders: Sequence[BookmarkNode], output: Path) -> None:
         write_html_node(lines, folder, 1)
     lines.append("</DL><p>")
 
-    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def print_folder_list(
-    root: BookmarkNode,
-    include_nested: bool,
-    include_bookmarks: bool,
-    folders_only: bool,
-    list_query: Optional[str],
-    case_sensitive: bool,
-) -> None:
-    list_root = resolve_exact_folder_path(root, list_query, case_sensitive=case_sensitive) if list_query else root
+def quantity(count: int, name: str) -> str:
+    return f"{count:,} {name}{'' if count == 1 else 's'}"
 
-    if include_bookmarks:
-        tree = Tree(f"[bold cyan]{rich_escape(list_root.title)}[/] [dim]({list_root.bookmark_count})[/]")
-        add_list_tree_nodes(tree, list_root, recursive=include_nested, include_bookmarks=not folders_only)
-        console.print(tree)
+
+def path_hint(folder: BookmarkNode, prefix: str = "→") -> Text:
+    path = folder.display_path
+    separator = "=" if path.startswith("-") else " "
+    return Text.assemble((f"{prefix} --list{separator}", "accent"), shlex.quote(path))
+
+
+def print_folders(folders: Sequence[BookmarkNode], *, heading: str, matches: bool = False) -> None:
+    if not folders:
+        console.print(Text(heading, style="folder"))
+        console.print("No subfolders. Use --tree to see any bookmarks here.", style="muted")
         return
 
-    if include_nested:
-        tree = Tree(f"[bold cyan]{rich_escape(list_root.title)}[/] [dim]({list_root.bookmark_count})[/]")
-        add_folder_tree_nodes(tree, list_root)
-        console.print(tree)
-        return
-
-    table_title = "Safari Root Bookmark Folders" if list_query is None else f"Folders Under {list_root.display_path}"
-    table = Table(title=table_title)
-    table.add_column("Folder")
-    table.add_column("Bookmarks", justify="right")
-    table.add_column("Nested Folders", justify="right")
-    table.add_column("Path")
-
-    folders = iter_root_folders(list_root) if list_query is None else child_folders(list_root)
-    for folder in folders:
-        table.add_row(
-            folder.title,
-            str(folder.bookmark_count),
-            str(max(folder.folder_count - 1, 0)),
-            folder.display_path,
-        )
-
+    # Keep paths out of cramped columns. Match paths always get a copyable line.
+    show_path = not matches and console.width >= 100
+    numbered = matches and len(folders) > 1
+    table = Table(
+        title=Text(heading, style="folder"), title_justify="left",
+        box=box.ROUNDED, border_style="muted", header_style="bold",
+    )
+    if numbered:
+        table.add_column("#", justify="right", style="muted")
+    table.add_column("Folder", style="match" if matches else "folder")
+    table.add_column("Bookmarks", style="count", justify="right")
+    table.add_column("Subfolders", justify="right")
+    if show_path:
+        table.add_column("Path", style="muted")
+    for index, folder in enumerate(folders, 1):
+        cells = [Text(folder.label), f"{folder.bookmark_count:,}", f"{folder.subfolder_count:,}"]
+        if numbered:
+            cells.insert(0, str(index))
+        if show_path:
+            cells.append(Text(folder.display_path))
+        table.add_row(*cells)
     console.print(table)
+    if matches:
+        for index, folder in enumerate(folders, 1):
+            console.print(path_hint(folder, f"{index}." if numbered else "→"), soft_wrap=True)
+    else:
+        total = sum(folder.bookmark_count for folder in folders)
+        console.print(f"{quantity(len(folders), 'folder')} · {quantity(total, 'bookmark')} in listed folders", style="muted")
 
 
-def add_folder_tree_nodes(tree: Tree, node: BookmarkNode) -> None:
-    for child in node.children:
-        if not child.is_folder:
-            continue
-        branch = tree.add(f"[bold cyan]{rich_escape(child.title)}[/] [dim]({child.bookmark_count})[/]")
-        add_folder_tree_nodes(branch, child)
+def folder_label(folder: BookmarkNode) -> Text:
+    return Text.assemble(("📁 " + folder.label, "folder"), (f"  ({folder.bookmark_count:,})", "count"))
 
 
-def add_list_tree_nodes(tree: Tree, node: BookmarkNode, recursive: bool, include_bookmarks: bool) -> None:
-    for child in node.children:
-        if child.is_folder:
-            branch = tree.add(f"[bold cyan]{rich_escape(child.title)}[/] [dim]({child.bookmark_count})[/]")
-            if recursive:
-                add_list_tree_nodes(branch, child, recursive=recursive, include_bookmarks=include_bookmarks)
-        elif include_bookmarks:
-            tree.add(f"[green]{rich_escape(child.title)}[/] [dim]{rich_escape(child.url or '')}[/]")
+def print_tree(root: BookmarkNode, *, recursive: bool, bookmarks: bool) -> None:
+    def add_children(branch: Tree, parent: BookmarkNode) -> None:
+        for child in parent.children:
+            if child.is_folder:
+                subtree = branch.add(folder_label(child))
+                if recursive:
+                    add_children(subtree, child)
+            elif bookmarks:
+                branch.add(Text.assemble(
+                    ("🔖 " + child.title, "bookmark"), ("\n   " + (child.url or ""), "muted"),
+                ))
+
+    tree = Tree(folder_label(root), guide_style="muted")
+    add_children(tree, root)
+    console.print(tree)
+
+
+def export_selection(folders: Sequence[BookmarkNode], source: Path, output: Path) -> None:
+    if not folders:
+        raise SelectionError("No folders were selected for export.")
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.exists() and output.samefile(source):
+            raise CliError("The HTML output would overwrite the source plist. Choose a different file.")
+        export_html(folders, output)
+    except OSError as error:
+        raise CliError(f"Could not write {output}: {error.strerror}") from error
+
+    selection = folders[0].display_path if len(folders) == 1 else quantity(len(folders), "top-level folder")
+    bookmarks = sum(folder.bookmark_count for folder in folders)
+    subfolders = sum(folder.subfolder_count for folder in folders)
+    summary = Text.assemble(
+        (selection, "folder"), "\n",
+        (quantity(bookmarks, "bookmark"), "count"), "  ·  ", quantity(subfolders, "subfolder"), "\n",
+        ("Output  ", "accent"), str(output),
+    )
+    console.print(Panel.fit(
+        summary, title=Text("✓ Export complete", style="success"), title_align="left",
+        border_style="green", padding=(0, 1),
+    ))
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="safari_bookmarks_export.py",
-        description="Export selected Safari bookmark folders to Firefox/Chrome importable HTML.",
+        prog=SCRIPT_PATH.name,
+        description="Browse Safari bookmark folders and export them to HTML for Firefox or Chrome.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Search syntax:\n"
-            "  --search \"Dev\"                  Search the current list scope for Dev. Exact matches win, partial matches follow.\n"
-            "  --list BookmarksMenu / Gaming --search \"some folder\"\n"
-            "                                  Search inside BookmarksMenu / Gaming.\n"
-            "  --list BookmarksMenu / Gaming --search \"some folder\" --all\n"
-            "                                  Search all nested folders under Gaming.\n"
-            "\n"
-            "List syntax:\n"
-            "  --list                          List root folders.\n"
-            "  --list \"Dev\"                    List child folders inside root folder Dev. Exact match only.\n"
-            "  --list Dev / Tools              List child folders inside Dev / Tools. Exact match only.\n"
-            "  --list Dev / \"My Tools\" / Docs  Quote only folder names that contain spaces.\n"
-            "  --list Dev / Tools --all        Print every nested folder under Dev / Tools.\n"
-            "  --list Dev / Tools --tree       Print folders and bookmarks directly under Dev / Tools.\n"
-            "  --list Dev / Tools --tree --all\n"
-            "                                  Print all nested folders and bookmarks under Dev / Tools.\n"
-            "  --list Dev / Tools --export     Export Dev / Tools.\n"
-            "\n"
-            "Common uses:\n"
-            "  safari_bookmarks_export.py --list\n"
-            "  safari_bookmarks_export.py --list --all\n"
-            "  safari_bookmarks_export.py --list \"Dev Docs\" --tree --all\n"
-            "  safari_bookmarks_export.py --list \"Dev Docs\" --export\n"
-            "  safari_bookmarks_export.py --search \"Dev Docs\"\n"
-            "  safari_bookmarks_export.py --list BookmarksMenu / Gaming --search \"some folder\"\n"
+            "Examples:\n"
+            "  %(prog)s --list\n"
+            '  %(prog)s --list "Work / Projects" --all\n'
+            '  %(prog)s --search "design" --tree\n'
+            '  %(prog)s --list Work --search "design" --export design.html\n'
+            "\nSearch always includes nested folders. --all controls the displayed tree."
         ),
-        formatter_class=HelpfulFormatter,
     )
     parser.add_argument(
-        "--search",
-        action="append",
-        dest="searches",
-        metavar="QUERY",
-        help="Search child folders in the current --list scope, or root when --list is omitted. Can be used more than once.",
+        "--list", nargs="*", metavar="PATH",
+        help="List top-level folders or select an exact path separated by /.",
     )
     parser.add_argument(
-        "-s",
-        "--source",
-        default=DEFAULT_SOURCE,
-        help="Safari Bookmarks.plist path.",
+        "--search", action="append", dest="searches", metavar="NAME",
+        help="Find folders anywhere or under --list. Exact names win over partial matches. Repeatable.",
+    )
+    parser.add_argument("--all", action="store_true", help="Show all levels of the folder tree.")
+    parser.add_argument("--tree", action="store_true", help="Show a tree including bookmark titles and URLs.")
+    parser.add_argument("--folders-only", action="store_true", help="Hide bookmarks in a --tree view.")
+    parser.add_argument(
+        "--export", nargs="?", const="", metavar="FILE",
+        help="Save as HTML. A search must match one folder. Omit FILE for a dated file beside the script.",
     )
     parser.add_argument(
-        "-o",
-        "--output",
-        type=Path,
-        help="Output HTML file for --export. Defaults to the script folder with a dated filename.",
+        "-s", "--source", default=DEFAULT_SOURCE, metavar="PLIST",
+        help="Read a different Safari plist (default: %(default)s).",
     )
-    parser.add_argument(
-        "--export",
-        action="store_true",
-        help="Write selected folder(s) to Firefox/Chrome importable HTML.",
-    )
-    parser.add_argument(
-        "--list",
-        nargs="*",
-        metavar="QUERY",
-        help="List root folders, or list child folders under an exact slash-separated folder path.",
-    )
-    parser.add_argument(
-        "--all",
-        action="store_true",
-        help="With --list, print every nested folder as a tree.",
-    )
-    parser.add_argument(
-        "--tree",
-        action="store_true",
-        help="With --list, include bookmark entries in tree output.",
-    )
-    parser.add_argument(
-        "--folders-only",
-        action="store_true",
-        help="With --tree, hide bookmark entries and show nested folders only.",
-    )
+    parser.add_argument("-o", "--output", metavar="FILE", help="Also accepts --export -o FILE for compatibility.")
     return parser
-
-
-def summarize_matches(matches: Sequence[BookmarkNode]) -> None:
-    table = Table(title="Matched Folders")
-    table.add_column("Folder")
-    table.add_column("Bookmarks", justify="right")
-    table.add_column("Path")
-    for folder in matches:
-        table.add_row(folder.title, str(folder.bookmark_count), folder.display_path)
-    console.print(table)
 
 
 def run(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    list_requested = args.list is not None
-    list_query = normalize_list_query(args.list)
-    searches = list(args.searches or [])
-
-    if args.tree and not list_requested:
-        parser.error("--tree can only be used with --list")
+    exporting = args.export is not None
+    if args.list is None and not args.searches:
+        parser.error("choose --list or --search NAME")
     if args.folders_only and not args.tree:
-        parser.error("--folders-only can only be used with --list --tree")
-    if args.all and not list_requested:
-        parser.error("--all can only be used with --list")
-    if args.output and not args.export:
-        parser.error("--output can only be used with --export")
-    if args.export and searches:
-        parser.error("--export cannot be used with --search")
-    if not list_requested and not searches:
-        parser.error("provide --search, or use --list")
+        parser.error("--folders-only requires --tree")
+    if args.output is not None and not exporting:
+        parser.error("--output requires --export")
+    if args.output is not None and args.export:
+        parser.error("give the output file once, using --export FILE or --export -o FILE")
 
-    source_path = Path(os.path.expandvars(os.path.expanduser(args.source)))
-    root = load_bookmarks(source_path)
-    list_root = resolve_exact_folder_path(root, list_query, case_sensitive=False) if list_query else root
+    source = Path(os.path.expandvars(args.source)).expanduser()
+    root = load_bookmarks(source)
+    path = " ".join(args.list or []).strip()
+    if args.list and not path:
+        raise SelectionError("Enter a folder path or use --list on its own for all top-level folders.")
+    scope = resolve_exact_folder_path(root, path) if path else root
 
-    list_export_targets: list[BookmarkNode] = []
-    if list_requested:
-        print_folder_list(
-            root,
-            include_nested=args.all,
-            include_bookmarks=args.tree,
-            folders_only=args.folders_only,
-            list_query=list_query,
-            case_sensitive=False,
-        )
-        list_export_targets = [list_root] if list_query else list(iter_root_folders(root))
-        if not searches and not args.export:
+    if args.searches:
+        targets = resolve_target_folders(scope, args.searches)
+        if not exporting or len(targets) != 1 or args.tree:
+            location = scope.display_path if path else "All Safari bookmarks"
+            console.print(Text.assemble(
+                ("🔍 Search  ", "accent"), (", ".join(args.searches), "match"), ("  ·  ", "muted"), location,
+            ))
+        if exporting and len(targets) != 1:
+            print_folders(targets, heading="Matched Folders", matches=True)
+            raise SelectionError("Export needs one unique folder. Use a --list path above. No file was written.")
+        if args.tree:
+            for folder in targets:
+                console.print(path_hint(folder), soft_wrap=True)
+                print_tree(folder, recursive=args.all, bookmarks=not args.folders_only)
+        elif not exporting:
+            print_folders(targets, heading="Matched Folders", matches=True)
+    else:
+        if args.tree or args.all:
+            print_tree(scope, recursive=args.all, bookmarks=args.tree and not args.folders_only)
+        elif not exporting:
+            heading = f"Folders under {scope.display_path}" if path else "Safari Bookmark Folders"
+            print_folders(list(iter_folders(scope)), heading=heading)
+        if not exporting:
             return 0
+        targets = [scope] if path else list(iter_folders(root))
 
-    search_matches = (
-        resolve_target_folders(list_root, searches, case_sensitive=False, include_nested=args.all) if searches else []
-    )
-    if searches:
-        summarize_matches(search_matches)
-        if not args.export and not list_requested:
-            return 0
-
-    if not args.export:
-        return 0
-
-    export_targets = dedupe_folders(list_export_targets)
-    if not export_targets:
-        raise CliError("No folders were selected for export.")
-
-    output = args.output or default_output_path(export_targets)
-    if output.exists() and output.samefile(source_path):
-        raise CliError("The HTML output would overwrite the source plist. Choose a different --output path.")
-    export_html(export_targets, output)
-    if not searches:
-        summarize_matches(export_targets)
-    console.print(f"[bold green]Exported[/] {len(export_targets)} folder(s) to [bold]{output}[/]")
+    if exporting:
+        destination = args.export or args.output
+        output = Path(destination).expanduser() if destination else default_output_path(targets)
+        export_selection(targets, source, output)
     return 0
 
 
@@ -603,7 +552,10 @@ def main() -> None:
     try:
         raise SystemExit(run())
     except CliError as error:
-        error_console.print(f"[bold red]Error:[/] {error}")
+        if isinstance(error, SelectionError):
+            error_console.print(Text.assemble(("⚠ ", "warning"), str(error)))
+        else:
+            error_console.print(Text.assemble(("✗ Error  ", "failure"), str(error)))
         raise SystemExit(1) from error
 
 
