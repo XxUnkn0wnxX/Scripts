@@ -73,3 +73,11 @@ The user authorized promotion to `master` only after this audit and successful C
 | T08.01 | Check the existing recovery tests and host tools without operating live services. Add a mutually exclusive `--restart` mode that shares the installation lock and recovery path, skips package work and reports failure if recovery cannot be confirmed. Keep the existing behavior after a successful install. |
 | T08.02 | Adapt service recovery to the detected macOS release, available launchctl commands and observed daemon state. Prefer graceful recovery, avoid unsafe escalation, trace decisions with optional debug logging and verify process replacement. Exercise older and current Intel and Apple Silicon environments through isolated tests. Update the guide. |
 | T08.03 | Review the integrated changes, local verification, documentation and publication scope. Require another independent audit and passing CI on the exact develop revision before promoting to master. Report the final checks and branch readback in the delivery message. |
+
+## G09 · Release locks containing macOS metadata
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T09.01 | Confirm the stale Downloads lock contains only metadata and the run has stopped before clearing it. Reproduce the cleanup failure in isolated tests. |
+| T09.02 | Remove the full contents of both locks created by this run regardless of metadata names. Preserve other runs’ locks, external files and any recovery set needed after a failed rollback. Warn when cleanup cannot finish. Verify normal, failed and interrupted runs and update the guide. |
+| T09.03 | Audit the integrated changes and local verification. Require independent review and successful CI on the exact develop commit before promoting it to master. Verify both remote branches and report the results in the delivery message. |

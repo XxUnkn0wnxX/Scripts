@@ -2389,10 +2389,47 @@ def test_restart_denial_never_triggers_a_forceful_fallback(tmp_path: Path, state
 def test_restart_respects_existing_install_lock_and_never_removes_it(tmp_path: Path):
     lock = tmp_path / "tmp/installation.lock"
     lock.mkdir(parents=True)
+    (lock / ".DS_Store").write_bytes(b"other run")
     result = _run_zsh('usbmuxd_launchctl() { print touched; }; fetch_ios_pkgs_main --restart', cwd=tmp_path)
     assert result.returncode == 1 and "another installation or restart" in result.stderr
-    assert "touched" not in result.stdout and lock.is_dir()
+    assert "touched" not in result.stdout and (lock / ".DS_Store").read_bytes() == b"other run"
     assert not (tmp_path / "home/Downloads").exists()
+
+
+def test_restart_releases_lock_with_metadata_even_after_failure(tmp_path: Path):
+    result = _run_zsh(r'''
+restart_mobile_services() {
+  print -r -- finder > "$TMPDIR/installation.lock/.DS_Store" || return 99
+  print -r -- sidecar > "$TMPDIR/installation.lock/._service" || return 99
+  print -r -- attempted
+  return 1
+}
+fetch_ios_pkgs_main --restart
+''', cwd=tmp_path)
+    assert result.returncode == 1 and "attempted" in result.stdout
+    assert not (tmp_path / "tmp/installation.lock").exists()
+
+
+def test_restart_warns_if_lock_removal_fails_without_masking_success(tmp_path: Path):
+    result = _run_zsh(r'''
+restart_mobile_services() {
+  functions[/bin/rm]='return 1'
+  return 0
+}
+fetch_ios_pkgs_main --restart
+''', cwd=tmp_path)
+    assert result.returncode == 0 and "could not remove lock" in result.stderr
+    assert (tmp_path / "tmp/installation.lock").is_dir()
+
+
+def test_restart_cannot_use_an_unverifiable_new_lock(tmp_path: Path):
+    result = _run_zsh(r'''
+package_lock_id() { return 1; }
+restart_mobile_services() { print touched; }
+fetch_ios_pkgs_main --restart
+''', cwd=tmp_path)
+    assert result.returncode == 1 and "Cannot verify the new lock" in result.stderr
+    assert "touched" not in result.stdout and (tmp_path / "tmp/installation.lock").is_dir()
 
 
 @pytest.mark.parametrize("version,arch", (("10.9.5", "x86_64"), ("10.15", "arm64"), ("15.0", "unknown")))
@@ -2529,6 +2566,90 @@ def test_existing_install_lock_is_not_removed_or_bypassed(tmp_path: Path):
     assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
 
 
+def test_existing_download_lock_is_preserved_even_with_only_metadata(tmp_path: Path):
+    lock = tmp_path / "home/Downloads/.fetch-ios-pkgs.lock"
+    lock.mkdir(parents=True)
+    (lock / "._other").write_bytes(b"other run")
+    trace = tmp_path / "blocked.trace"
+    result = _run_zsh(_main_body(_main_fixture(tmp_path), trace, ("--download-only",)), cwd=tmp_path)
+    assert result.returncode == 1 and "another active download" in result.stderr
+    assert (lock / "._other").read_bytes() == b"other run"
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+
+
+def test_lock_cleanup_removes_metadata_and_allows_immediate_retry(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    downloads = tmp_path / "home/Downloads"
+    downloads.mkdir(parents=True)
+    (downloads / ".DS_Store").write_bytes(b"outside lock")
+    mock = r'''
+functions[real_save_downloads]=$functions[save_downloads]
+save_downloads() {
+  local folder
+  for folder in "$HOME/Downloads/.fetch-ios-pkgs.lock" "$TMPDIR/installation.lock"; do
+    [[ -d "$folder" ]] || return 1
+    print -r -- finder > "$folder/.DS_Store" || return 1
+    print -r -- sidecar > "$folder/._CoreTypes.pkg" || return 1
+    /bin/mkdir -p "$folder/.Spotlight-V100/nested" || return 1
+    print -r -- unknown > "$folder/.Spotlight-V100/nested/future metadata" || return 1
+    /bin/ln -s "$HOME/Downloads" "$folder/.link" || return 1
+  done
+  real_save_downloads
+}
+'''
+    result = _run_zsh(_main_body(fixture, tmp_path / "first.trace", extra_mocks=mock), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert not (downloads / ".fetch-ios-pkgs.lock").exists()
+    assert not (tmp_path / "tmp/installation.lock").exists()
+    assert (downloads / ".DS_Store").read_bytes() == b"outside lock"
+    assert (downloads / "CoreTypes.pkg").read_bytes() == b"core package"
+    retry = _run_zsh(_main_body(fixture, tmp_path / "retry.trace"), cwd=tmp_path)
+    assert retry.returncode == 0, retry.stderr
+
+
+def test_lock_replaced_during_transfer_stops_before_saving_or_installing(tmp_path: Path):
+    mock = r'''
+functions[real_verify_package]=$functions[verify_package]
+verify_package() {
+  real_verify_package "$@" || return 1
+  if [[ "$1" == */CoreTypes.pkg ]]; then
+    /bin/mv "$HOME/Downloads/.fetch-ios-pkgs.lock" "$HOME/original" || return 1
+    /bin/ln -s "$HOME/other" "$HOME/Downloads/.fetch-ios-pkgs.lock" || return 1
+  fi
+  return 0
+}
+'''
+    other = tmp_path / "home/other"
+    other.mkdir(parents=True)
+    trace = tmp_path / "swap.trace"
+    result = _run_zsh(_main_body(_main_fixture(tmp_path), trace, extra_mocks=mock), cwd=tmp_path)
+    assert result.returncode == 1 and "lock changed" in result.stderr
+    downloads = tmp_path / "home/Downloads"
+    assert (downloads / ".fetch-ios-pkgs.lock").is_symlink()
+    assert not list(other.iterdir()) and not list(downloads.glob("*.pkg"))
+    assert not (tmp_path / "tmp/installation.lock").exists()
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+
+
+def test_lock_cleanup_leaves_replacement_directory_and_symlink_alone(tmp_path: Path):
+    mock = r'''
+restart_mobile_services() {
+  local folder="$HOME/Downloads/.fetch-ios-pkgs.lock"
+  /bin/mv "$folder" "$HOME/original" || return 1
+  /bin/mkdir "$folder" || return 1
+  print -r -- other > "$folder/.DS_Store" || return 1
+  /bin/mv "$TMPDIR/installation.lock" "$TMPDIR/original" || return 1
+  /bin/ln -s "$folder" "$TMPDIR/installation.lock" || return 1
+}
+'''
+    result = _run_zsh(_main_body(_main_fixture(tmp_path), tmp_path / "swap.trace", extra_mocks=mock),
+                      cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "home/Downloads/.fetch-ios-pkgs.lock/.DS_Store").read_text() == "other\n"
+    assert (tmp_path / "tmp/installation.lock").is_symlink()
+    assert result.stderr.count("lock changed") == 2
+
+
 def test_signed_metadata_with_a_changed_child_framework_is_rejected(tmp_path: Path):
     fixture = _main_fixture(tmp_path)
     trace = tmp_path / "bundle-mismatch.trace"
@@ -2596,7 +2717,7 @@ def test_conflicting_primary_framework_version_is_not_used_for_a_dry_run(tmp_pat
     assert not (tmp_path / "home/Downloads").exists()
 
 
-@pytest.mark.parametrize("failure", ("copy", "move", "INT", "TERM", "HUP", "conflict", "directory"))
+@pytest.mark.parametrize("failure", ("copy", "move", "INT", "TERM", "HUP", "conflict", "directory", "lock"))
 def test_incomplete_publication_restores_only_our_files(tmp_path: Path, failure: str):
     fixture = _main_fixture(tmp_path)
     downloads = tmp_path / "home/Downloads"
@@ -2611,6 +2732,7 @@ def test_incomplete_publication_restores_only_our_files(tmp_path: Path, failure:
     # the old CoreTypes needs restoring and the new MobileDevice needs removal.
     mock = f'FAIL_SAVE={failure}\n' + r'''
 copy_download() {
+  print -r -- finder > "$HOME/Downloads/.fetch-ios-pkgs.lock/.DS_Store" || return 1
   /bin/cp "$1" "$2" || return 1
   if [[ "$FAIL_SAVE" == copy && "$2" == */AppleKIS.pkg ]]; then
     print -rn -- truncated > "$2"
@@ -2647,6 +2769,12 @@ move_download() {
         print -r -- "fault|conflict" >> "$TRACE"
         return 1
         ;;
+      lock)
+        /bin/mv "$HOME/Downloads/.fetch-ios-pkgs.lock" "$HOME/original-lock" || return 1
+        /bin/mkdir "$HOME/Downloads/.fetch-ios-pkgs.lock" || return 1
+        print -r -- "fault|lock" >> "$TRACE"
+        return 1
+        ;;
     esac
   fi
   return 0
@@ -2662,14 +2790,21 @@ move_download() {
         [] if failure == "copy" else ["moved|CoreTypes.pkg", "moved|MobileDeviceOnDemandPackage.pkg"]
     )
     assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
+    assert not (tmp_path / "tmp/installation.lock").exists()
+    _assert_private_staging_cleaned(lines)
+    if failure == "lock":
+        assert "Cannot safely restore Downloads" in result.stderr
+        assert (downloads / ".fetch-ios-pkgs.lock").is_dir()
+        assert mobile.read_bytes() == b"mobile package" and core.read_bytes() == b"core package"
+        backups = list(downloads.parent.glob("original-lock/save.*/previous/CoreTypes.pkg"))
+        assert len(backups) == 1 and backups[0].read_bytes() == b"original core"
+        return
     assert not mobile.exists()
     if failure == "directory":
         assert (kis / "AppleKIS.pkg").read_bytes() == b"unrelated"
         assert (downloads.parent / "old-kis").read_bytes() == b"original KIS"
     else:
         assert kis.read_bytes() == b"original KIS"
-    assert not (tmp_path / "tmp/installation.lock").exists()
-    _assert_private_staging_cleaned(lines)
     if failure == "conflict":
         assert "Could not fully restore" in result.stderr and core.read_bytes() == b"unrelated"
         backups = list(downloads.glob(".fetch-ios-pkgs.lock/save.*/previous/CoreTypes.pkg"))

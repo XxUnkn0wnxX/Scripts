@@ -114,6 +114,8 @@ Both download modes save verified copies in **`~/Downloads`**. The script compar
 
 The files keep their individual names, so the final replacements happen one at a time. If a replacement fails or the script catches Ctrl-C, a hangup or a termination request during that step, it attempts to restore the previous set. Wait for **Files saved in** before opening the packages.
 
+On exit, the script removes the lock folders it created, including any Finder files, sidecars and nested metadata. It checks each folder’s identity before cleanup and leaves a replaced lock alone. If it cannot restore the previous downloads, it keeps the Downloads lock and its backups for recovery. The separate install and restart lock can still be released.
+
 After the full set passes, normal mode repeats the installed-version check under a lock shared by copies of this script. The installer reads the original verified files from the private folder in this order.
 
 1. CoreTypes
@@ -131,7 +133,7 @@ If an installer fails, later installs and service recovery stop. Earlier success
 - **Incomplete catalog coverage** — If Apple’s release lookup fails, the script still checks the Mac’s own catalog families and any usable seed. A failed catalog request can hide a newer set. Retry later if the result looks old. Older Macs also need working HTTPS and trusted certificates.
 - **No compatible product** — Check the source and rejection warnings. A retired catalog, unrecognised Apple rule, missing package metadata or unsupported Mac can prevent selection. The script will not assemble a set from different products.
 - **Verification failed** — Check network access, free space and macOS certificate trust. Allow space for the downloads, temporary extraction and final copies. No installation starts after a failed check.
-- **Lock already exists** — Check for another run before retrying. An interrupted run can leave `~/Downloads/.fetch-ios-pkgs.lock` or `/private/tmp/.fetch-ios-pkgs.install.lock`. Leave a lock alone while another run may still be active.
+- **Lock already exists or cleanup warned** — Check for another run before retrying. Even a folder containing only metadata can mark an active run. Once you confirm the script has stopped, check `~/Downloads/.fetch-ios-pkgs.lock` and `/private/tmp/.fetch-ios-pkgs.install.lock`. Remove a stale lock only if it is yours and contains no recovery files. If the lock changed, locate the original folder before attempting recovery.
 - **Interrupted save** — A power loss or forced kill can stop cleanup. If recovery fails or another program replaces a file, leave the packages unopened. Once you confirm the script has stopped, preserve the hidden Downloads lock folder, including any `save.*/previous/` backups, by moving it aside. Resolve any stale install lock, then run `--download-only` again for a complete verified set.
 - **Restart not confirmed** — `--restart` reports failure and returns a nonzero status unless it observes a replacement `usbmuxd` process. After a normal install, the same recovery failure is a warning and the successful installation result remains successful. Finder and iTunes may still need to rediscover the device. Unlock and reconnect the cable once it is safe to do so.
 
@@ -164,7 +166,9 @@ FETCH_IOS_PKGS_ZSH=/usr/local/bin/zsh python3 -m pytest -q tests/fetch_ios_pkgs
 
 Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Diagnostic tests cover maintenance notices, console and file traces across package, restart-only, and debug modes, private file creation and failed writes.
 
-Save tests interrupt a three-package update, truncate a staged copy, fail a rename and replace a file during rollback. They check that prior files survive and recovery preserves unrelated changes. Other checks simulate Rosetta detection, transfer failures, package trust failures, installer results and `launchctl` service observations and actions. The suite makes no live Apple requests or service restarts. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
+Save tests interrupt a three-package update, truncate a staged copy, fail a rename and replace a file during rollback. They check that prior files survive and recovery preserves unrelated changes. Lock tests add nested metadata, retry immediately, simulate cleanup failures and check that replacement folders, symlink targets and recovery backups survive.
+
+Other checks simulate Rosetta detection, transfer failures, package trust failures, installer results and `launchctl` service observations and actions. The suite makes no live Apple requests or service restarts. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
 
 </details>
 

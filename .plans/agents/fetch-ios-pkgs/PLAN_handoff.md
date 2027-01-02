@@ -110,3 +110,13 @@ Both entry points call the same `restart_mobile_services` function under the sha
 Review identified ambiguous launchctl output that could have triggered a legacy load. The corrected parser rejects truncated rows, invalid statuses, duplicate targets and incomplete tables. The independent reviewer accepted the correction. The help text and guide table agree on all arguments.
 
 On Intel Big Sur, 265 tests passed on Zsh 5.8 in 79.38 s. The same 54 focused checks passed on Zsh 5.0.5, 5.3.1 and 5.9.2. The command capability test reads local help only. All service observations and changes use fixtures, including the post-install integration case. The final commit still needs its own audit and matching develop CI before promotion. Verify both remote branches and report that evidence without changing the tested tree.
+
+## Lock cleanup
+
+G08 reached both branches at `a0f95a7` after independent review and [develop CI](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53268207402). G09 starts there. A completed install left Finder metadata in the Downloads lock. With no active run, no shared installation lock and no backups in the directory, the parent removed that single file and the empty lock. Both saved packages remained in place.
+
+The parent owns the patch, tests, guide and publication. Use isolated fixture homes for all further cleanup tests and simulate installation and service recovery. A failed restore must retain its recovery directory. Require an independent review and matching develop CI before the requested promotion.
+
+The baseline reproduced the stale lock after a successful save, copy or rename failures and handled signals. Both locks now record their identity after creation. Cleanup verifies the directory, owner, device and inode before removing its entire tree. A changed lock or a failed restore protects the recovery data. Cleanup warnings leave the underlying command result intact. A pre-existing lock still blocks a second run regardless of its contents.
+
+On Intel Big Sur, 272 tests passed on system Zsh in 86.31 s. Review added a check before saving in case the Downloads lock moved during a transfer, plus one regression case. The final 21 focused tests passed on Zsh 5.0.5, 5.3.1, 5.8 and 5.9.2 in 18.65, 19.61, 22.99 and 16.66 s respectively. The immediate retry test deliberately completes two runs in the same fixture home. Independent source review passed. Verify the committed revision with the full 273-test CI suite and a final audit before fast-forwarding master. Report the run links and branch readback without modifying the tested tree.

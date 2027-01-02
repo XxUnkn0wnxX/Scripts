@@ -63,3 +63,11 @@
 | [x] | T08.01 | Service-only mode shares recovery and locking, bypasses packages and returns a meaningful result. Default install semantics remain intact. |
 | [x] | T08.02 | Host and capability selection, safe fallback, verification and debug behavior covered in fixtures and the guide. |
 | [x] | T08.03 | Candidate reviewed and verified locally. Promotion requires a final independent audit and matching green CI on develop. |
+
+## G09 · Release locks containing macOS metadata
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T09.01 | Confirm and clear the inactive metadata-only lock and reproduce the failure in isolation. |
+| [x] | T09.02 | Both locks, arbitrary metadata, failure and interruption, recovery files, other runs and cleanup warnings covered in the implementation, tests and guide. |
+| [x] | T09.03 | Local candidate audited. Promotion remains gated on independent review and matching develop CI. Report both remote refs after promotion. |

@@ -848,14 +848,45 @@ select_catalog_product() (
 installed_root() { print -r -- /; }
 install_lock_path() { print -r -- /private/tmp/.fetch-ios-pkgs.install.lock; }
 
-acquire_install_lock() {
-  local pending
-  pending="$(install_lock_path)" || return 1
-  if ! /bin/mkdir "$pending" 2>/dev/null; then
-    print -ru2 -- "Cannot acquire $pending. Check for another installation or restart."
+package_lock_id() {
+  [[ -d "$1" && ! -L "$1" && -O "$1" ]] && /usr/bin/stat -f '%d:%i' "$1"
+}
+
+acquire_package_lock() {
+  local dir reason id
+  case "$1" in
+    downloads) dir="$target_dir/.fetch-ios-pkgs.lock"; reason='active download or installation' ;;
+    install) dir="$(install_lock_path)" || return 1; reason='installation or restart' ;;
+    *) return 1 ;;
+  esac
+  if ! /bin/mkdir "$dir" 2>/dev/null; then
+    print -ru2 -- "Cannot acquire $dir. Check for another $reason."
     return 1
   fi
-  install_lock="$pending"
+  if ! id="$(package_lock_id "$dir")" || [[ -z "$id" ]]; then
+    print -ru2 -- "Cannot verify the new lock. Check $dir before retrying."
+    return 1
+  fi
+  if [[ "$1" == downloads ]]; then
+    lock_id="$id"
+    lock_dir="$dir"
+  else
+    install_lock_id="$id"
+    install_lock="$dir"
+  fi
+}
+
+check_package_lock() {
+  [[ -n "$2" && "$(package_lock_id "$1")" == "$2" ]] && return 0
+  print -ru2 -- "Warning: lock changed or could not be verified. Leaving $1 untouched."
+  return 1
+}
+
+release_package_lock() {
+  [[ -n "$1" ]] || return 0
+  check_package_lock "$1" "$2" || return 1
+  # Finder and other macOS tools can leave files or directories at any depth.
+  /bin/rm -rf "$1" || print -ru2 -- "Warning: could not remove lock $1. Check it before retrying."
 }
 
 # The installer reopens verified files by path. A private child alone cannot
@@ -1015,13 +1046,15 @@ finish_package_run() {
   setopt localoptions
   set +e
   cleanup_done=1
-  if (( publishing )) && ! restore_downloads; then
+  # Both the staged files and the rollback copies live inside the Downloads lock.
+  if (( publishing )) && ! check_package_lock "$lock_dir" "$lock_id"; then
+    print -ru2 -- 'Cannot safely restore Downloads. Locate the original lock and its backups.'
+  elif (( publishing )) && ! restore_downloads; then
     print -ru2 -- "Could not fully restore Downloads. Keep the recovery files in $publish_dir/previous."
-  elif [[ -n "$publish_dir" ]]; then
-    /bin/rm -rf "$publish_dir"
+  else
+    release_package_lock "$lock_dir" "$lock_id"
   fi
-  [[ -z "$lock_dir" ]] || /bin/rmdir "$lock_dir" 2>/dev/null || true
-  [[ -z "$install_lock" ]] || /bin/rmdir "$install_lock" 2>/dev/null || true
+  release_package_lock "$install_lock" "$install_lock_id"
   [[ -z "$work_dir" ]] || /bin/rm -rf "$work_dir"
 }
 
@@ -1203,7 +1236,8 @@ restart_mobile_services() {
 # reaches it. The outer scope keeps the cleanup state alive for Zsh's EXIT trap.
 fetch_ios_pkgs_main() {
   setopt localoptions localtraps
-  local work_dir='' target_dir="$HOME/Downloads" download_dir='' publish_dir='' lock_dir='' install_lock=''
+  local work_dir='' target_dir="$HOME/Downloads" download_dir='' publish_dir=''
+  local lock_dir='' lock_id='' install_lock='' install_lock_id=''
   local publishing=0 cleanup_done=0
   local -A original_ids saved_ids
   local -a names
@@ -1290,7 +1324,7 @@ run_ios_package_command() {
   trap 'finish_package_run; exit 130' INT
   trap 'finish_package_run; exit 143' TERM
   if [[ "$mode" == restart ]]; then
-    acquire_install_lock || return 1
+    acquire_package_lock install || return 1
     echo 'Restarting usbmuxd interrupts device connections. No packages will be downloaded or installed.'
     if (( EUID != 0 )); then
       echo 'Service recovery may ask for an administrator password.'
@@ -1349,11 +1383,7 @@ run_ios_package_command() {
   fi
 
   /bin/mkdir -p "$target_dir" || return 1
-  if ! /bin/mkdir "$target_dir/.fetch-ios-pkgs.lock" 2>/dev/null; then
-    print -u2 -- "Cannot acquire $target_dir/.fetch-ios-pkgs.lock. Check for another active download or installation."
-    return 1
-  fi
-  lock_dir="$target_dir/.fetch-ios-pkgs.lock"
+  acquire_package_lock downloads || return 1
   download_dir="$work_dir/packages"
   /bin/mkdir "$download_dir" || return 1
   roles=(CoreTypes MobileDevice AppleKIS)
@@ -1383,8 +1413,13 @@ run_ios_package_command() {
   if [[ "$mode" == install ]]; then
     # The target volume is shared by all users. Serialize the final comparison
     # through installation and service recovery, including across home folders.
-    acquire_install_lock || return 1
+    acquire_package_lock install || return 1
     check_installed "$work_dir" final-receipts > "$work_dir/final-check" || return 1
+  fi
+  # The Downloads lock may have moved during a long transfer.
+  if ! check_package_lock "$lock_dir" "$lock_id"; then
+    lock_dir=''
+    return 1
   fi
   publish_dir="$(/usr/bin/mktemp -d "$lock_dir/save.XXXXXXXX")" || return 1
   if ! save_downloads; then
