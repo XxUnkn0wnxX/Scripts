@@ -40,3 +40,17 @@
 | [x] | T05.01 | Dynamic Apple release discovery with optional native seed on both architectures, host fallbacks and explicit partial coverage diagnostics. |
 | [x] | T05.02 | Actual Mac eligibility is authoritative. Offline, older Zsh and live metadata checks verify fallback, incompatibility and install safety. |
 | [x] | T05.03 | Documentation and review complete. Published `67d1b3a` on develop only. All six hosted jobs passed across the [offline and live metadata runs](PLAN_handoff.md#dynamic-discovery-ci). |
+
+## G06 · Explain discovery and flag possible format changes
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T06.01 | Potential Apple format changes get actionable notices. Expected absences, outages and incompatible hosts retain their ordinary handling. |
+| [x] | T06.02 | Console and private file traces work in all modes without altering operations. Tests and the guide cover logging, notices and fallback. |
+
+## G07 · Audit the release candidate
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T07.01 | The staging finding is closed. Offline tests cover the verified installer paths, Downloads copies, cleanup and verbose output. The live metadata preview passed. |
+| [x] | T07.02 | Independent review passed. The scoped changes, guide, develop-only workflow guards and fast-forward ancestry were checked. Promotion remains conditional on exact-commit CI. |

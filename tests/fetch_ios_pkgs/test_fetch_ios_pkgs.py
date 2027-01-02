@@ -669,14 +669,23 @@ def test_seed_parser_rejects_missing_or_invalid_developer_seed(tmp_path: Path, s
     assert result.returncode != 0
 
 
-def test_install_pkg_calls_installer_with_expected_flags_and_stops_on_failure(tmp_path: Path):
+@pytest.mark.parametrize("debug", (False, True))
+def test_install_pkg_calls_installer_with_expected_flags_and_stops_on_failure(tmp_path: Path, debug: bool):
     package_path = tmp_path / "CoreTypes.pkg"
     package_path.write_bytes(b"package")
     trace = tmp_path / "installer.trace"
     body = f"""
 TRACE={_shell_quote(trace)}
+ios_debug={int(debug)}
+if (( ios_debug )); then
+  ios_log_file=discovery.log
+  open_discovery_log "$ios_log_file" || exit 1
+  discovery_debug "discovery finished"
+fi
 fake_installer() {{
   print -r -- "installer|$*" >> "$TRACE"
+  print -r -- "installer progress"
+  print -ru2 -- "installer diagnostic"
   return ${{FAKE_STATUS:-0}}
 }}
 INSTALLER_CMD=(fake_installer)
@@ -691,6 +700,9 @@ print -r -- "status|$first_status|$second_status"
     result = _run_zsh(body, cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert "status|0|1" in result.stdout
+    assert result.stdout.count("installer progress") == result.stderr.count("installer diagnostic") == 2
+    if debug:
+        assert (tmp_path / "discovery.log").read_text() == "[debug] discovery finished\n"
     assert _trace_lines(trace) == [
         f"installer|-verboseR -pkg {package_path} -target /",
         f"installer|-verboseR -pkg {package_path} -target /",
@@ -1160,6 +1172,9 @@ def test_selector_rejects_bad_newer_distribution_and_uses_older_candidate(tmp_pa
     result = _select(catalog, cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[0] == "old"
+    assert ("Maintenance:" in result.stderr) == (damage == "unknown-id")
+    if damage == "unknown-id":
+        assert "com.apple.pkg.UnknownDevice.2000A47" in result.stderr and "update" in result.stderr
 
 
 def test_selector_verified_mobile_filename_rename(tmp_path: Path):
@@ -1239,6 +1254,10 @@ def test_selector_rejects_unrecognized_distribution_and_metadata_inputs(tmp_path
     result = _select(catalog, cwd=tmp_path)
     assert result.returncode != 0
     assert not (tmp_path / "selection.json").exists()
+    if damage in ("nested-gate", "nested-choice", "extra-condition"):
+        assert "Maintenance:" in result.stderr and "update" in result.stderr
+    if damage == "nested-gate":
+        assert "allowed-os-versions" in result.stderr
 
 
 def test_unconditional_kis_is_selected_on_earlier_macos(tmp_path: Path):
@@ -1349,6 +1368,34 @@ def test_main_receipt_comparison_reports_block_and_allows_downloads(
         assert "CoreTypes" in result.stdout + result.stderr
 
 
+def _assert_private_staging_cleaned(lines: list[str]) -> Path:
+    lookup = next(line for line in lines if line.startswith("lookup|"))
+    staging = Path(lookup.split("|", 2)[2]).parent
+    assert staging.parent == Path("/private/tmp") and staging.name.startswith("fetch-ios-pkgs.")
+    assert not staging.exists()
+    return staging
+
+
+def test_staging_rejects_unprotected_parents_and_symlinks(tmp_path: Path):
+    (tmp_path / "alias").symlink_to("/private/tmp")
+    result = _run_zsh('''
+staging_parent_is_safe /private/tmp || exit 1
+staging_parent_is_safe "$PWD" && exit 2
+staging_parent_is_safe "$PWD/alias" && exit 3
+staging_parent_is_safe "$PWD/missing" && exit 4
+exit 0
+''', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def test_unsafe_staging_stops_before_fetch_or_install(tmp_path: Path):
+    trace = tmp_path / "calls"
+    body = _main_body(_main_fixture(tmp_path), trace, extra_mocks="staging_parent_is_safe() { return 1; }")
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode != 0 and "private package staging" in result.stderr
+    assert not trace.exists() and not (tmp_path / "home/Downloads").exists()
+
+
 @pytest.mark.parametrize("mode", ("--dry-run", "--download-only", ""))
 def test_main_modes_print_selected_urls_and_only_default_installs(tmp_path: Path, mode: str):
     fixture = _main_fixture(tmp_path)
@@ -1358,10 +1405,12 @@ def test_main_modes_print_selected_urls_and_only_default_installs(tmp_path: Path
     args = (mode,) if mode else ()
     result = _run_zsh(_main_body(fixture, trace, args), cwd=tmp_path, home=home)
     assert result.returncode == 0, result.stderr or result.stdout
+    assert "[debug]" not in result.stdout + result.stderr and "Maintenance:" not in result.stderr
     output = result.stdout + result.stderr
     assert fixture["core_url"] in output
     assert fixture["mobile_url"] in output
     lines = _trace_lines(trace)
+    staging = _assert_private_staging_cleaned(lines)
     assert sum(line.startswith("curl|") for line in lines) == (1 if mode == "--dry-run" else 3)
     assert not any(line.startswith("sudo|") for line in lines)
     downloads = home / "Downloads"
@@ -1395,7 +1444,7 @@ def test_main_modes_print_selected_urls_and_only_default_installs(tmp_path: Path
             "MobileDeviceOnDemandPackage.pkg",
         ]
         installed_paths = [Path(line.split("|", 1)[1]) for line in lines if line.startswith("install|")]
-        assert all((tmp_path / "tmp") in path.parents for path in installed_paths)
+        assert all(path.parent == staging / "packages" for path in installed_paths)
         assert all(downloads not in path.parents for path in installed_paths)
         install_positions = [index for index, line in enumerate(lines) if line.startswith("install|")]
         download_positions = [index for index, line in enumerate(lines) if line.startswith("curl|")][1:]
@@ -1659,7 +1708,7 @@ def test_earlier_fetch_or_parse_failure_stops_before_installation(tmp_path: Path
     assert result.returncode != 0
     lines = _trace_lines(trace)
     assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
-    assert not any(line.startswith("install|") for line in lines)
+    _assert_private_staging_cleaned(lines)
     assert not list((tmp_path / "tmp").iterdir())
     downloads = tmp_path / "home/Downloads"
     assert not downloads.exists() or not list(downloads.iterdir())
@@ -1678,6 +1727,199 @@ def test_main_falls_back_to_public_catalog_when_seed_fetch_fails(tmp_path: Path)
 
 def _public_requests(trace: Path) -> list[str]:
     return [line.split("|")[1] for line in _trace_lines(trace) if line.startswith("catalog-public|")]
+
+
+@pytest.mark.parametrize(("args", "mode", "filename"), (
+    (("--debug",), "install", None),
+    (("--debug", "run.log"), "install", "run.log"),
+    (("--dry-run", "--debug"), "dry-run", None),
+    (("--debug", "check with spaces.txt", "--dry-run"), "dry-run", "check with spaces.txt"),
+    (("--debug", "--download-only"), "download-only", None),
+    (("--download-only", "--debug", "download.log"), "download-only", "download.log"),
+))
+def test_debug_traces_discovery_without_changing_the_mode(
+    tmp_path: Path, args: tuple[str, ...], mode: str, filename: str | None,
+):
+    fixture = _main_fixture(tmp_path)
+    root = tmp_path / "Seeding.framework"
+    seed = root / "Resources/SeedCatalogs.plist"
+    seed.parent.mkdir(parents=True)
+    seed.write_bytes(plistlib.dumps({
+        "DeveloperSeed": fixture["catalog_url"], "PublicSeed": "not-logged", "CustomerSeed": "not-logged",
+    }))
+    trace = tmp_path / "calls"
+    result = _run_zsh(_main_body(fixture, trace, args, seed_root=root), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "[debug]" not in result.stdout
+    assert "Selected product: 142-23719" in result.stdout
+    assert "Maintenance:" not in result.stderr
+    messages = result.stderr
+    if filename:
+        log = tmp_path / filename
+        assert log.stat().st_mode & 0o777 == 0o600
+        messages = log.read_text()
+        assert all(line in result.stderr for line in messages.splitlines())
+    else:
+        assert not list(tmp_path.glob("*.log")) and not list(tmp_path.glob("*.txt"))
+    for label in (f"Mode {mode}", "Target macOS 11.7.11 (x86_64)", "SeedCatalogs.plist",
+                  "Seed manifest fields:", "DeveloperSeed", "PublicAssetSets.macOS", "Catalog order: 11",
+                  "Catalogs downloaded: 2", "seed.plist: candidate", "public-11.plist: repeat",
+                  "142-23719.dist", ".pkm", "passed distribution", "Selected 142-23719"):
+        assert label in messages
+    for secret in ("?seed=", "#catalog", "?sig=", "not-logged", "administrator password"):
+        assert secret not in messages
+    calls = _trace_lines(trace)
+    assert sum(line.startswith("install|") for line in calls) == (2 if mode == "install" else 0)
+    assert ("restart" in calls) == (mode == "install")
+    assert (tmp_path / "home/Downloads").exists() == (mode != "dry-run")
+    assert sum(line.startswith("curl|") for line in calls) == (1 if mode == "dry-run" else 3)
+    assert not list((tmp_path / "tmp").iterdir())
+
+
+@pytest.mark.parametrize("case", ("existing", "symlink", "dangling", "directory", "no-parent"))
+def test_debug_refuses_unsafe_logs_before_network_or_install(tmp_path: Path, case: str):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "calls"
+    target = tmp_path / "prior.txt"
+    target.write_text("unchanged")
+    log = tmp_path / "output.log"
+    if case == "existing":
+        log = target
+    elif case == "symlink":
+        log.symlink_to(target)
+    elif case == "dangling":
+        log.symlink_to(tmp_path / "absent")
+    elif case == "directory":
+        log.mkdir()
+    else:
+        log = tmp_path / "missing/output.log"
+    result = _run_zsh(_main_body(fixture, trace, ("--debug", str(log))), cwd=tmp_path)
+    assert result.returncode != 0 and not trace.exists()
+    assert target.read_text() == "unchanged" and not (tmp_path / "absent").exists()
+    assert not (tmp_path / "home/Downloads").exists()
+
+
+@pytest.mark.parametrize(("args", "code"), (
+    (("--debug", "never.log", "--help"), 0),
+    (("--debug", "never.log", "--debug"), 2),
+    (("--debug", "never.log", "--dry-run", "--download-only"), 2),
+    (("--debug", "never.log", "--invalid"), 2),
+    (("--debug", "unexpected.pkg"), 2),
+))
+def test_debug_validates_all_arguments_before_creating_logs(tmp_path: Path, args: tuple[str, ...], code: int):
+    trace = tmp_path / "calls"
+    result = _run_zsh(_main_body(_main_fixture(tmp_path), trace, args), cwd=tmp_path)
+    assert result.returncode == code and not trace.exists()
+    assert not (tmp_path / "never.log").exists() and not (tmp_path / "unexpected.pkg").exists()
+    if code == 0:
+        assert "--debug" in result.stdout and "still installs" in result.stdout
+
+
+def test_debug_reports_new_seed_and_catalog_formats_without_following_unknown_urls(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    root = tmp_path / "Seeding.framework"
+    seed = root / "Resources/SeedCatalogs.plist"
+    seed.parent.mkdir(parents=True)
+    seed.write_bytes(plistlib.dumps({
+        "DeveloperSeed": fixture["catalog_url"],
+        "FutureSeed": "https://swscan.apple.com/untrusted.plist?secret=value",
+        "AnotherManifest": "private-metadata",
+    }))
+    catalog = _write_catalog(tmp_path / "new.plist", raw=plistlib.dumps({"NextProducts": {}}))
+    trace = tmp_path / "calls"
+    body = _main_body(fixture, trace, ("--dry-run", "--debug", "evidence.log"),
+                      public_catalogs={"11": catalog}, seed_root=root)
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0 and "Selected product: 142-23719" in result.stdout
+    log = (tmp_path / "evidence.log").read_text()
+    for messages in (log, result.stderr):
+        assert "Maintenance:" in messages and "may need an update" in messages
+        assert "FutureSeed" in messages and "AnotherManifest" in messages
+        assert "no Products dictionary" in messages and "NextProducts" in messages
+        assert "private-metadata" not in messages and "secret=value" not in messages
+    assert "untrusted.plist" not in trace.read_text()
+
+
+def test_maintenance_notices_are_visible_without_debug_and_fallback_remains_eligible(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    root = tmp_path / "Seeding.framework"
+    seed = root / "Resources/SeedCatalogs.plist"
+    seed.parent.mkdir(parents=True)
+    seed.write_bytes(plistlib.dumps({"OtherSeed": "unused"}))
+    trace = tmp_path / "calls"
+    body = _main_body(fixture, trace, ("--dry-run",), seed_root=root,
+                      releases='{"PublicAssetSets":{"macOS":{"NextVersion":"99.0"}}}')
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0 and "Selected product: 142-23719" in result.stdout
+    assert "Maintenance: SeedCatalogs.plist" in result.stderr
+    assert "Maintenance: Apple release metadata" in result.stderr
+    assert "[debug]" not in result.stderr and "99.0" not in result.stderr
+    assert _public_requests(trace) == [CATALOG_TEMPLATE.format("11")]
+
+
+def test_debug_logs_terminal_parser_errors_and_deduplicates_seed_aliases(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    root = tmp_path / "Seeding.framework"
+    seed = root / "Versions/A/Resources/SeedCatalogs.plist"
+    seed.parent.mkdir(parents=True)
+    seed.write_bytes(plistlib.dumps({"DeveloperSeed": {"manifest": "ignored"}}))
+    (root / "Versions/Current").symlink_to("A")
+    (root / "Resources").symlink_to("Versions/Current/Resources")
+    public = _write_catalog(tmp_path / "changed.plist", raw=plistlib.dumps({
+        "Products": {"new": {"NextPackages": []}},
+    }))
+    trace = tmp_path / "calls"
+    body = _main_body(fixture, trace, ("--debug", "failed.log"), seed_root=root,
+                      public_catalogs={"11": public})
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode != 0
+    log = (tmp_path / "failed.log").read_text()
+    assert log.count("unfamiliar DeveloperSeed value type") == 1
+    assert "Missing or invalid DeveloperSeed catalog URL" in log
+    assert "no recognised Packages lists" in log
+    assert "No complete device support products" in log
+    assert not any(line.startswith(("install|", "restart", "sudo|", "curl|")) for line in _trace_lines(trace))
+
+
+def test_debug_log_includes_the_host_rejection_without_fetching(tmp_path: Path):
+    trace = tmp_path / "calls"
+    body = _main_body(_main_fixture(tmp_path), trace, ("--debug", "host.txt"), hardware_architecture="unknown")
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode != 0 and not trace.exists()
+    assert "Failed to determine a supported hardware architecture." in (tmp_path / "host.txt").read_text()
+
+
+@pytest.mark.parametrize("field", ("Distributions", "MetadataURL"))
+def test_maintenance_reports_changed_product_fields_without_trusting_a_replacement(tmp_path: Path, field: str):
+    fixture = _main_fixture(tmp_path)
+    catalog = Path(fixture["catalog"])
+    data = plistlib.loads(catalog.read_bytes())
+    product = data["Products"]["142-23719"]
+    if field == "Distributions":
+        product["Distributions"] = {"FutureFormat": "https://swdist.apple.com/unknown.dist"}
+    else:
+        core = next(pkg for pkg in product["Packages"] if "CoreTypes.pkg" in pkg["URL"])
+        core["NewManifestURL"] = core.pop("MetadataURL")
+    catalog.write_bytes(plistlib.dumps(data))
+    trace = tmp_path / "calls"
+    result = _run_zsh(_main_body(fixture, trace, ("--debug", "report.txt"),
+                                 seed_root=tmp_path / "absent"), cwd=tmp_path)
+    log = (tmp_path / "report.txt").read_text()
+    assert result.returncode != 0 and "Maintenance:" in log
+    assert ("Distributions" if field == "Distributions" else "NewManifestURL") in log
+    assert "unknown.dist" not in trace.read_text() and not (tmp_path / "home/Downloads").exists()
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+
+
+def test_debug_log_write_failure_continues_with_console_trace(tmp_path: Path):
+    trace = tmp_path / "calls"
+    body = _main_body(_main_fixture(tmp_path), trace, ("--debug", "lost.log", "--dry-run"),
+                      extra_mocks="open_discovery_log() { exec 3>&-; return 0; }")
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "debug log write failed" in result.stderr and "[debug] Selected 142-23719" in result.stderr
+    assert "Maintenance:" not in result.stderr and "Dry run complete" in result.stdout
+    assert not (tmp_path / "home/Downloads").exists()
 
 
 @pytest.mark.parametrize("seed_present", (True, False))
@@ -1714,6 +1956,7 @@ def test_global_discovery_checks_future_public_releases_with_or_without_seed(tmp
     assert "Unsupported host architecture x86_64" in result.stderr
     assert "Incompatible macOS 11.7.11" in result.stderr
     assert "production catalog 100 unavailable" in result.stderr
+    assert "Maintenance:" not in result.stderr
     assert _public_requests(trace) == [CATALOG_TEMPLATE.format(v) for v in ("100", "43", "12", "11")]
     lines = _trace_lines(trace)
     assert sum(line.startswith("lookup|") for line in lines) == 1
@@ -1746,6 +1989,7 @@ def test_global_discovery_uses_compat_alias_when_seed_and_lookup_are_unusable(tm
     assert result.returncode == 0, result.stderr or result.stdout
     assert "Selected product: 142-23719" in result.stdout and "AppleKIS URL:" not in result.stdout
     assert "Apple release" in result.stderr and "no usable native" in result.stderr
+    assert ("Maintenance:" in result.stderr) == (failure == "wrong-platform")
     assert _public_requests(trace) == [CATALOG_TEMPLATE.format(v) for v in ("11", "10.16")]
 
 
@@ -2236,14 +2480,13 @@ def test_signed_metadata_with_a_changed_child_framework_is_rejected(tmp_path: Pa
 
 
 def test_seed_lookup_continues_past_an_unusable_readable_plist(tmp_path: Path):
-    body = r'''
-seed_catalog_readable() { return 0; }
-read_catalog_data() {
-  [[ "$2" == */Versions/Current/Resources/SeedCatalogs.plist ]] || return 1
-  print -r -- "https://swscan.apple.com/secondary.sucatalog"
-}
-get_catalog_url
-'''
+    first = tmp_path / "Resources/SeedCatalogs.plist"
+    current = tmp_path / "Versions/Current/Resources/SeedCatalogs.plist"
+    first.parent.mkdir()
+    current.parent.mkdir(parents=True)
+    first.write_bytes(plistlib.dumps({"OtherSeed": "unused"}))
+    current.write_bytes(plistlib.dumps({"DeveloperSeed": "https://swscan.apple.com/secondary.sucatalog"}))
+    body = 'seed_catalog_root() { print -r -- "$PWD"; }\nget_catalog_url'
     result = _run_zsh(body, cwd=tmp_path)
     assert result.returncode == 0
     assert result.stdout.strip() == "https://swscan.apple.com/secondary.sucatalog"

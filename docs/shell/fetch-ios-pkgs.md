@@ -28,6 +28,34 @@ Check the detected macOS version, hardware architecture, Apple product ID, URLs 
 
 Only the default mode can request administrator access. Password entry in Terminal is invisible. **Equal versions reinstall and older versions upgrade.** If an installed component is newer or its version cannot be compared safely, the script blocks the entire installation. A blocked preview returns a failure status and explains why.
 
+Add `--debug` to trace discovery in Terminal. Supply a new `.log` or `.txt` filename immediately after it to save a copy. **`--debug` alone still installs and attempts a service restart.** Use `--dry-run` for a safe preview.
+
+<details>
+<summary>🔍 Trace discovery and understand maintenance notices</summary>
+
+| Command | What happens |
+| --- | --- |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --dry-run --debug` | Preview with a console trace. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --debug discovery.log --dry-run` | Preview and save the trace to `discovery.log`. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --download-only --debug "device support.txt"` | Download and verify packages, then leave them uninstalled. Save the discovery trace to the quoted filename. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --debug install.log` | **Run the normal installation** and save the discovery trace. |
+
+The trace goes to standard error. It shows the target OS and hardware, seed locations and field names, public release families, catalog requests, candidate order, distribution and package metadata requests, and the selection or rejection reasons. The file contains discovery diagnostics only. It omits URL queries and fragments from request traces, raw manifests, passwords and installer output. Review paths and product details before sharing.
+
+During installation, Terminal shows the installer's verbose output (`-verboseR`) whether or not you use `--debug`.
+
+Relative filenames use the current directory. The script creates a private file and refuses existing files, directories and symbolic links before contacting Apple. If writing fails later, the script warns and continues with console diagnostics.
+
+**Maintenance notices appear even without `--debug`.** An unfamiliar seed field, changed catalog structure or unsupported installer rule may mean the script needs an update. For example, a new field called `FutureSeed` could produce this notice.
+
+```text
+Maintenance: Unfamiliar seed fields ignored: FutureSeed. The script may need an update.
+```
+
+Discovery continues with recognised sources and rules. The script never follows an unfamiliar field just because it contains a URL. A missing optional seed, a failed request or an ordinary OS or CPU mismatch does not by itself indicate a format change. There is no background monitoring or stored history of past catalogs.
+
+</details>
+
 ## 🧭 Mac compatibility
 
 The script checks for macOS on Intel (`x86_64`) or Apple Silicon (`arm64`) before making requests. It uses the Mac’s built-in Zsh, `curl`, `osascript` with JavaScript for Automation and Foundation, `xar` and `pkgutil`. JavaScript for Automation requires OS X 10.10 or later. Apple’s package requirements can be stricter. ARM capability and Rosetta translation checks take precedence over an Intel result from `uname`.
@@ -74,7 +102,11 @@ A receipt is the Mac’s record of an installed package. The script reads matchi
 
 A preview cannot authenticate package bytes. Both download modes require approved Apple HTTPS sources, the expected file size, the catalog’s XAR table-of-contents digest and the Apple Software Update signing chain. The script extracts the flat archive into private temporary storage and compares its embedded package identity, version and declared bundles with the selected metadata. Verification runs no package scripts.
 
-A transfer or verification failure leaves existing downloads in place. After the full set passes, normal mode repeats the installed-version check under a lock shared by copies of this script. It saves copies in `~/Downloads` and installs from the private files in this order.
+**Where the files go** — Each run creates a private working folder under `/private/tmp` and cleans it up on exit. The script checks that the parent is a root-owned directory with the sticky bit set and refuses a symbolic link. A custom `TMPDIR` cannot redirect package staging.
+
+Both download modes save verified copies in **`~/Downloads`**. A transfer or verification failure leaves existing downloads in place. A dry run saves no packages.
+
+After the full set passes, normal mode repeats the installed-version check under a lock shared by copies of this script. The installer reads the original verified files from the private folder in this order.
 
 1. CoreTypes
 2. MobileDevice
@@ -111,7 +143,7 @@ The tests use `/bin/zsh` by default. To try another installed Zsh, set `FETCH_IO
 FETCH_IOS_PKGS_ZSH=/usr/local/bin/zsh python3 -m pytest -q tests/fetch_ios_pkgs
 ```
 
-Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Other checks simulate Rosetta detection, transfer failures, package trust failures, installer results and daemon recovery. The suite makes no live Apple requests or service changes. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
+Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Diagnostic tests cover maintenance notices, console and file traces in all three modes, private file creation and failed writes. Other checks simulate Rosetta detection, transfer failures, package trust failures, installer results and daemon recovery. The suite makes no live Apple requests or service changes. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
 
 </details>
 
@@ -120,7 +152,7 @@ Fixtures exercise the real macOS metadata parser with generated release lists, c
 
 The [Fetch iOS packages workflow](../../.github/workflows/fetch-ios-pkgs.yml) runs the offline suite on pushes to `develop` that change the script, Python files under `tests/fetch_ios_pkgs/` or the workflow itself. Documentation-only changes, unrelated scripts, other branches, tags and pull request events do not trigger it. A newer qualifying push replaces an unfinished automatic run. Manual runs stay independent.
 
-Live Apple checks require a manual dispatch. GitHub [documents a default-branch requirement](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) for the **Run workflow** button. While the file lives only on `develop`, use the verified GitHub CLI command from the repository root.
+Live Apple checks require a manual dispatch. Choose `develop` in **Run workflow** or run the command below from the repository root. The workflow skips jobs on every other ref, including `master`.
 
 ```sh
 gh workflow run fetch-ios-pkgs.yml --ref develop -f apple_check=offline

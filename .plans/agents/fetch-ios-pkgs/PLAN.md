@@ -48,3 +48,19 @@ Keep direct Apple downloads and the local installation path. The Mac’s true sy
 | T05.01 | Treat local DeveloperSeed discovery as optional across Intel and Apple Silicon. Replace the pinned public release chain with validated Apple Software Lookup Service versions and independent host-derived catalogs. Keep identifiers, sources and request count bounded. Warn when coverage is incomplete. |
 | T05.02 | Require a supported Mac host before discovery. Preserve all distribution, architecture, receipt and package checks. Cover missing, stale and malformed sources, legacy and future releases, older Zsh behavior and refusal of incompatible offers with offline tests and metadata-only checks. |
 | T05.03 | Update the guide, review the changes, push only develop and verify the native macOS CI jobs on the pushed revision. |
+
+## G06 · Explain discovery and flag possible format changes
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T06.01 | Add concise notices for unfamiliar seed, public release, catalog and product structures. Keep absent optional sources, transfer failures and ordinary incompatibility distinct. Never use diagnostic evidence to relax selection or trust checks. |
+| T06.02 | Trace discovery with `--debug`, optionally to a new private log, independently of install, dry run and download-only modes. Keep diagnostics separate from parser results. Test the modes, log safety, useful notices and fallback. Update the guide. |
+
+## G07 · Audit the release candidate
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T07.01 | Review the complete release diff and close any blocking findings. Verify staging, package publication, installer output and cleanup with offline tests and a live metadata preview. Keep real installs, devices and services out of scope. |
+| T07.02 | Confirm the scope, documentation, develop-only CI triggers and fast-forward ancestry before publishing the candidate. Require independent review of the repair. |
+
+The user authorized promotion to `master` only after this audit and successful CI on the exact `develop` commit. Verify both remote refs after promotion and report the final commit and run links in the delivery message.

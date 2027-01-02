@@ -72,3 +72,21 @@ T05.03 passed at `67d1b3a071a5865731e8256a82eceb83b3c32cf2` on develop. The [aut
 | Apple Silicon macOS 26.7.3 | 31.80 s | 30.09 s |
 
 All three manual previews found the native seed and seven public catalogs. Each selected `142-44118` and reported upgrades for CoreTypes, MobileDevice and AppleKIS. No package payloads, installations or service actions were requested. The subsequent documentation checkpoint records this evidence without changing the script, tests or workflow.
+
+## Discovery diagnostics
+
+Start this follow-up from `c992d34` on develop. The user requested short maintenance notices and optional `--debug` tracing to the console or a supplied file. Debugging is independent of the operational mode. Verify installation and service actions exclusively with mocks. Keep the live check metadata-only.
+
+G06 passed local verification and independent review. A new `.log` or `.txt` is created privately, after argument validation and before discovery. Invalid destinations stop the run. A later log write failure warns and continues on the console. Traces exclude raw manifests, query strings on request URLs, receipt dumps and installer output. Unfamiliar fields are diagnostic evidence only. The guide warns that `--debug` by itself retains installation behavior.
+
+The system Zsh 5.8 suite passed all 222 tests in 59.52 s. All 40 focused cases passed on Zsh 5.0.5 in 16.10 s, 5.3.1 in 16.01 s and 5.9.2 in 13.54 s on Intel Big Sur. The 5.0.5 check exposed a redirection status difference that was corrected before verification. A live dry run checked nine Apple catalogs, selected `142-44118` without AppleKIS and reported two reinstalls. All 56 private log lines matched console diagnostics. No package payload was downloaded, no installer or service action ran, and the temporary shell and traces were removed. The hosted results above apply to the preceding discovery release.
+
+## Release audit
+
+The user authorized a fast-forward to `master` after a clean audit and successful CI. The candidate starts from `c992d34` on `develop`. The reviewed difference from `master` at `75bb178` covers this script, tests, workflow and related documentation only. The workflow still limits automatic runs to relevant changes on `develop` and guards manual jobs by branch.
+
+Independent review found that a shared, unprotected `TMPDIR` could allow another account to replace the parent entry for verified files before installation. Every run now checks the ownership, directory type and sticky bit on `/private/tmp` before creating its private workspace there. The installer uses the verified originals. Both download modes keep copies in `~/Downloads`. The reviewer accepted the repair, tests and guide.
+
+On Intel Big Sur, 225 tests passed on Zsh 5.8 in 51.23 s. Seventeen focused cases passed on both 5.3.1 and 5.9.2, including staging, cleanup and verbose installer output with and without a debug log. The metadata-only preview checked nine catalogs and selected `142-44118` with two equal-version reinstalls and no AppleKIS. All 56 log lines matched console diagnostics.
+
+Publish the candidate to `develop` and verify the matching hosted jobs. If a job fails or the branch tips change, stop promotion and reassess. Fast-forward `master` only to the verified commit, read back both remote refs and return to `develop`. The delivery report carries the final revision and CI links so the promoted tree stays identical to the tested tree.

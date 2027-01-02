@@ -5,12 +5,14 @@
 
 usage() {
   cat <<'USAGE'
-Usage: fetch-ios-pkgs.zsh [--dry-run | --download-only]
+Usage: fetch-ios-pkgs.zsh [--dry-run | --download-only] [--debug [FILE]]
 
 No arguments     Verify versions, download packages, install CoreTypes then
                  MobileDevice and AppleKIS when applicable, and attempt restart.
 --dry-run        Check Apple metadata and installed versions without installing.
 --download-only  Verify and save packages in ~/Downloads without installing.
+--debug [FILE]   Trace discovery on stderr and optionally to a new .log or .txt.
+                 Debug alone still installs. Use --dry-run --debug for a preview.
 -h, --help       Show this help without fetching anything.
 
 Equal versions reinstall. Downgrades or uncertain comparisons block installation.
@@ -20,16 +22,52 @@ Apple packages have their own macOS requirements; see docs/shell/fetch-ios-pkgs.
 USAGE
 }
 
+# Keep diagnostics out of the line-oriented catalog and selection results.
+discovery_message() {
+  print -ru2 -- "$1"
+  if [[ -n "${ios_log_file:-}" ]] && ! print -ru3 -- "$1" 2>/dev/null; then
+    ios_log_file=''
+    print -ru2 -- 'Warning: debug log write failed. Continuing with console diagnostics.'
+  fi
+}
+
+discovery_debug() {
+  [[ "${ios_debug:-0}" == 1 ]] || return 0
+  discovery_message "[debug] $1"
+}
+
+open_discovery_log() {
+  setopt localoptions noclobber
+  # On Zsh 5.0.5 a successful redirection preserves the previous exit status.
+  if [[ ! -e "$1" && ! -L "$1" ]] && exec 3> "$1"; then
+    return 0
+  fi
+  print -ru2 -- "Cannot create debug log. Choose a new writable file: $1"
+  return 1
+}
+
 # JXA/Foundation keeps plist and XML parsing native, including on older Macs.
 # All downloaded code is data. Match only known Apple distribution predicates.
 # Zsh 5.0.5 misparses quotes and parentheses in a heredoc inside $(...).
 run_catalog_parser() {
-  /usr/bin/osascript -l JavaScript - "$@" <<'JXA'
+  /usr/bin/osascript -l JavaScript - "${ios_debug:-0}" "$@" <<'JXA'
 ObjC.import('Foundation');
 
 function fail(message) { throw new Error(message); }
 function check(ok, message) { if (!ok) fail(message); }
 function warn(message) { console.log('Warning: ' + message); }
+var tracing = false;
+function trace(message) { if (tracing) console.log('[debug] ' + message); }
+function maintenance(message) { console.log('Maintenance: ' + message + ' The script may need an update.'); }
+function knownRule(ok, message) {
+    if (!ok) fail('Maintenance: ' + message + '. The script may need an update.');
+}
+// Only show bounded field names, never arbitrary values from a new manifest.
+function fieldNames(object) {
+    return Object.keys(object).filter(function (key) {
+        return /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(key);
+    }).slice(0, 16);
+}
 function dict(v) { return v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date); }
 function readText(file) {
     var text = $.NSString.stringWithContentsOfFileEncodingError(file, $.NSUTF8StringEncoding, null);
@@ -122,6 +160,9 @@ function publicCatalogKeys(file, host, compat) {
         try {
             var data = JSON.parse(readText(file));
             var releases = data && data.PublicAssetSets && data.PublicAssetSets.macOS;
+            if (dict(data)) trace('Release manifest fields: ' + fieldNames(data).join(', '));
+            if (dict(data) && !Array.isArray(releases))
+                maintenance('Apple release metadata has no usable PublicAssetSets.macOS list.');
             check(Array.isArray(releases), 'Missing public macOS releases');
             var invalid = false, families = Object.create(null);
             releases.forEach(function (release) {
@@ -130,9 +171,12 @@ function publicCatalogKeys(file, host, compat) {
                 else invalid = true;
             });
             keys = Object.keys(families);
+            if (invalid && !keys.length)
+                maintenance('No macOS release record has a recognised ProductVersion.');
             check(keys.length, 'No usable public macOS releases');
             if (invalid) warn('Ignored malformed Apple release records. Catalog coverage may be incomplete.');
             keys.sort(function (a, b) { return compare(b, a); });
+            trace('Public macOS families: ' + keys.slice(0, limit).join(', '));
             if (keys.length > limit) {
                 warn('Limiting public discovery to the newest ' + limit + ' release families plus this Mac.');
                 keys.length = limit;
@@ -143,23 +187,35 @@ function publicCatalogKeys(file, host, compat) {
     }
     // Keep both outside the lookup limit. A system compatibility alias is a
     // catalog key only and must never be used as the target OS version.
-    add(releaseKey(host));
-    var alias = releaseKey(compat);
-    if (alias && compare(compat, host) < 0) add(alias);
+    var family = releaseKey(host), alias = releaseKey(compat);
+    add(family);
+    if (alias && alias !== family && compare(compat, host) < 0) {
+        add(alias);
+        trace('Compatibility alias: ' + alias);
+    }
+    trace('Host family ' + family + '. Catalog order: ' + keys.join(', '));
     return keys.join('\n');
 }
 
 function candidates(dir, catalogs) {
     var seen = Object.create(null), bad = Object.create(null);
     catalogs.forEach(function (file) {
-        var products;
+        var products, source = basename(file);
         try {
-            products = plist(file).Products;
-            check(dict(products), 'No Products dictionary');
+            var catalog = plist(file);
+            products = catalog.Products;
+            trace(source + ' fields: ' + fieldNames(catalog).join(', '));
+            if (!dict(products)) {
+                maintenance(source + ' has no Products dictionary. Skipping this catalog.');
+                return;
+            }
         } catch (e) { warn('Skipping catalog: ' + e.message); return; }
-        Object.keys(products).forEach(function (id) {
+        var ids = Object.keys(products), foundPackages = false;
+        trace(source + ': ' + ids.length + ' catalog products');
+        ids.forEach(function (id) {
             var p = products[id];
             if (!dict(p) || !Array.isArray(p.Packages)) { bad[id] = true; return; }
+            foundPackages = true;
             var packages = p.Packages.filter(dict).map(packageInfo).filter(Boolean);
             if (!packages.some(function (pkg) { return pkg.name === 'CoreTypes.pkg'; })) {
                 bad[id] = true;
@@ -170,8 +226,19 @@ function candidates(dir, catalogs) {
             try {
                 check(/^[A-Za-z0-9_-]+$/.test(id), 'Invalid product ID');
                 check(p.PostDate instanceof Date && isFinite(p.PostDate.getTime()), 'Invalid PostDate');
-                var dist = p.Distributions && appleURL(p.Distributions.English || p.Distributions.en);
+                knownRule(dict(p.Distributions) && (p.Distributions.English || p.Distributions.en),
+                          'Unrecognised Distributions format');
+                var dist = appleURL(p.Distributions.English || p.Distributions.en);
                 check(dist && /\.dist$/.test(basename(dist)), 'Missing or unsafe distribution URL');
+                if (!seen[id]) p.Packages.filter(dict).forEach(function (item) {
+                    var name = basename(item.URL);
+                    if (!/^[A-Za-z0-9_.-]+\.pkg$/.test(name) || typeof item.MetadataURL === 'string') return;
+                    var alternatives = fieldNames(item).filter(function (key) {
+                        return /metadata|manifest|packageinfo/i.test(key);
+                    });
+                    if (alternatives.length)
+                        maintenance(id + ' has unfamiliar metadata for ' + name + ': ' + alternatives.join(', ') + '.');
+                });
                 var unique = [], keys = Object.create(null);
                 packages.forEach(function (pkg) {
                     var key = JSON.stringify(pkg);
@@ -183,12 +250,16 @@ function candidates(dir, catalogs) {
                 check(unique.length >= 2 && unique.length <= 8, 'Incomplete or unexpected package set');
                 var entry = {id:id, date:p.PostDate.toISOString().replace('.000Z','Z'), dist:dist, packages:unique};
                 if (seen[id] && JSON.stringify(seen[id]) !== JSON.stringify(entry)) fail('Conflicting catalogs');
+                trace(source + ': ' + (seen[id] ? 'repeat ' : 'candidate ') + id + ' ' + entry.date +
+                      ' [' + unique.map(function (pkg) { return pkg.name; }).join(', ') + ']');
                 seen[id] = entry;
             } catch (e) {
                 bad[id] = true;
                 warn('Skipping product ' + JSON.stringify(id) + ': ' + e.message);
             }
         });
+        if (ids.length && !foundPackages)
+            maintenance(source + ' contains products but no recognised Packages lists.');
     });
     var list = Object.keys(seen).filter(function (id) {
         if (bad[id]) warn('Discarding conflicting catalog records for ' + id);
@@ -197,6 +268,7 @@ function candidates(dir, catalogs) {
     list.sort(function (a,b) {
         return Date.parse(b.date) - Date.parse(a.date) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     });
+    trace('Distinct candidates in date order: ' + (list.map(function (p) { return p.id; }).join(', ') || 'none'));
     check(list.length, 'No complete device support products in the available catalogs.');
     save(dir + '/candidates.json', JSON.stringify(list));
     return list.map(function (p, i) {
@@ -227,12 +299,12 @@ function predicates(root, choice, host) {
     }).join('');
     function consume(pattern, reason) {
         var match = pattern.exec(script);
-        check(match, 'Unrecognised ' + reason);
+        knownRule(match, 'Unrecognised ' + reason);
         script = script.slice(match[0].length);
         return match;
     }
     knownStructure(one(root,'volume-check'), ['script'], []);
-    check(attr(one(root,'volume-check'),'script') === 'VolumeCheck()' &&
+    knownRule(attr(one(root,'volume-check'),'script') === 'VolumeCheck()' &&
           !children(root,'installation-check').length, 'Unsupported installation check');
     consume(/^function VolumeCheck\(prefix\)\{var myTargetSystemVersion=\(my\.target\.systemVersion\|\|system\.files\.plistAtPath\(my\.target\.mountpoint\+'\/System\/Library\/CoreServices\/SystemVersion\.plist'\)\);/, 'volume check');
     var count = 0;
@@ -246,7 +318,7 @@ function predicates(root, choice, host) {
     check(count, 'Missing macOS requirement');
     consume(/^return true;\}/, 'volume check result');
     // Visibility suppresses the offer on an up-to-date Mac. Equality must allow reinstallation.
-    check(attr(choice,'visible') === 'Plist0(my.target.mountpoint)', 'Unknown offer predicate');
+    knownRule(attr(choice,'visible') === 'Plist0(my.target.mountpoint)', 'Unknown offer predicate');
     var visibility = consume(/^function Plist0\(prefix\)\{var plist=system\.files\.plistAtPath\(prefix\+'\/System\/Library\/PrivateFrameworks\/MobileDevice\.framework\/Versions\/A\/Resources\/Info\.plist'\);if\(!plist\)\{return true;\}var plistKeyValue=plist\['CFBundleVersion'\];if\(!plistKeyValue\)\{return true;\}if\(system\.compareVersions\(plistKeyValue,'([0-9.]+)'\)>=0\)\{return false;\}return true;\}/, 'framework visibility check');
     check(validVersion(visibility[1]), 'Invalid framework version');
     var kisActive = null;
@@ -257,13 +329,13 @@ function predicates(root, choice, host) {
         var cmp = compare(host, kis[1] || kis[2]);
         kisActive = ({'>=':cmp>=0, '>':cmp>0, '<=':cmp<=0, '<':cmp<0})[kis[3]];
     }
-    check(script === '', 'Additional unknown distribution code');
+    knownRule(script === '', 'Additional unknown distribution code');
     return {mobile:visibility[1], kis:kisActive};
 }
 
 function packageRole(id) {
     var m = /^com\.apple\.pkg\.(MobileDeviceOnDemand|MobileDeviceSU2|CoreTypes|AppleKIS)\.([A-Za-z0-9]+)$/.exec(id);
-    check(m, 'Unknown package identifier ' + id);
+    knownRule(m, 'Unknown package identifier ' + (/^[A-Za-z0-9_.-]{1,128}$/.test(id) ? id : '(invalid)'));
     return {role:m[1].indexOf('MobileDevice') === 0 ? 'MobileDevice' : m[1], build:m[2]};
 }
 // Only use system bundle locations under known Apple trees. Compare these
@@ -300,12 +372,14 @@ function knownStructure(node, attributes, elements) {
     var attrs = node.attributes, i;
     for (i = 0; i < attrs.count; ++i) {
         var key = ObjC.unwrap(attrs.objectAtIndex(i).name);
-        check(attributes.indexOf(key) !== -1, 'Unknown distribution attribute: ' + key);
+        knownRule(attributes.indexOf(key) !== -1, 'Unknown distribution attribute: ' + key);
     }
     for (i = 0; i < node.childCount; ++i) {
         var child = node.childAtIndex(i);
-        if (child.kind === $.NSXMLElementKind)
-            check(elements.indexOf(ObjC.unwrap(child.name)) !== -1, 'Unknown distribution requirement');
+        if (child.kind === $.NSXMLElementKind) {
+            var name = ObjC.unwrap(child.name);
+            knownRule(elements.indexOf(name) !== -1, 'Unknown distribution requirement: ' + name);
+        }
     }
 }
 function resolve(dir, index, host, arch) {
@@ -314,7 +388,7 @@ function resolve(dir, index, host, arch) {
     var root = xml(dir + '/' + index + '.dist', 'installer-gui-script');
     knownStructure(root, ['minSpecVersion'], ['options','title','volume-check','pkg-ref','tags','platforms',
                    'choices-outline','choice','script','localization']);
-    check(attr(root,'minSpecVersion') === '1', 'Unknown distribution specification');
+    knownRule(attr(root,'minSpecVersion') === '1', 'Unknown distribution specification');
     // The known Apple distributions list i386 for both legacy platforms,
     // including on ARM. Only hostArchitectures describes the supported CPUs.
     if (children(root,'platforms').length) {
@@ -323,7 +397,7 @@ function resolve(dir, index, host, arch) {
         ['client','server'].forEach(function (name) {
             var platform = one(platforms, name);
             knownStructure(platform, ['arch'], []);
-            check(attr(platform,'arch') === 'i386' && !content(platform), 'Unknown platform requirement');
+            knownRule(attr(platform,'arch') === 'i386' && !content(platform), 'Unknown platform requirement');
         });
     }
     var choice = one(root,'choice'), options = one(root,'options');
@@ -332,14 +406,14 @@ function resolve(dir, index, host, arch) {
                    'suDisabledGroupID','start_selected','versStr','visible'], ['pkg-ref']);
     var cpus = (attr(options,'hostArchitectures') || '').split(',').map(function (s) {return s.trim();});
     check(cpus.indexOf(arch) !== -1, 'Unsupported host architecture ' + arch);
-    check(attr(choice,'start_selected') === 'true' && attr(choice,'id'), 'Unknown choice conditions');
+    knownRule(attr(choice,'start_selected') === 'true' && attr(choice,'id'), 'Unknown choice conditions');
     var outlines = children(root,'choices-outline');
     check(outlines.length, 'Missing choice outline');
     outlines.forEach(function (group) {
         knownStructure(group, ['ui'], ['line']);
         var line = one(group,'line');
         knownStructure(line, ['choice'], []);
-        check(attr(line,'choice') === attr(choice,'id'), 'Unknown choice outline');
+        knownRule(attr(line,'choice') === attr(choice,'id'), 'Unknown choice outline');
     });
     var rules = predicates(root, choice, host);
     var wanted = Object.create(null), build, byId = Object.create(null), inactive = Object.create(null);
@@ -351,10 +425,10 @@ function resolve(dir, index, host, arch) {
               'Duplicate or mismatched product identity');
         build = part.build;
         var active = attr(ref,'active');
-        check(active === null || (role === 'AppleKIS' && active === 'Script1(my.target.mountpoint)' &&
+        knownRule(active === null || (role === 'AppleKIS' && active === 'Script1(my.target.mountpoint)' &&
               rules.kis !== null), 'Unknown component conditions');
         if (role === 'AppleKIS') {
-            check(name === 'AppleKIS.pkg', 'Unexpected AppleKIS filename');
+            knownRule(name === 'AppleKIS.pkg', 'Unexpected AppleKIS filename');
             linkedKIS = active !== null;
         }
         byId[id] = {name:name, active:active};
@@ -404,7 +478,7 @@ function resolve(dir, index, host, arch) {
     var selected = [core, mobile];
     if (kis) selected.push(kis);
     product.packages.forEach(function (pkg) {
-        check(inactive[pkg.name] || selected.indexOf(pkg) !== -1, 'Unrecognised or ambiguous package ' + pkg.name);
+        knownRule(inactive[pkg.name] || selected.indexOf(pkg) !== -1, 'Unrecognised or ambiguous package ' + pkg.name);
     });
     save(dir + '/selection.json', JSON.stringify({packages:selected}));
     save(dir + '/downloads', selected.map(function (pkg) {
@@ -534,7 +608,18 @@ function compareInstalled(selection, folder, root) {
 function perform(argv) {
     switch (argv[0]) {
     case 'seed':
-        var url = appleURL(plist(argv[1]).DeveloperSeed);
+        var seed = plist(argv[1]), fields = fieldNames(seed);
+        trace('Seed manifest fields: ' + (fields.join(', ') || 'none'));
+        var extra = fields.filter(function (name) {
+            return /seed|catalog|manifest/i.test(name) && !/^(Customer|Developer|Public)Seed$/.test(name);
+        });
+        if (!Object.prototype.hasOwnProperty.call(seed, 'DeveloperSeed'))
+            maintenance('SeedCatalogs.plist has no DeveloperSeed field.');
+        else if (typeof seed.DeveloperSeed !== 'string')
+            maintenance('SeedCatalogs.plist has an unfamiliar DeveloperSeed value type.');
+        else if (extra.length)
+            maintenance('Unfamiliar seed fields ignored: ' + extra.join(', ') + '.');
+        var url = appleURL(seed.DeveloperSeed);
         check(url && /^https:\/\/swscan\.apple\.com\//.test(url), 'Missing or invalid DeveloperSeed catalog URL.');
         return url.replace(/\.gz$/, '');
     case 'public-keys': return publicCatalogKeys(argv[1], argv[2], argv[3]);
@@ -549,6 +634,7 @@ function perform(argv) {
 // A known rejection (for example a newer product's OS requirement) should
 // print as an ordinary diagnostic, without osascript's script error boilerplate.
 function run(argv) {
+    tracing = argv.shift() === '1';
     try { return perform(argv); }
     catch (e) { return 'REJECT: ' + e.message; }
 }
@@ -556,10 +642,23 @@ JXA
 }
 
 read_catalog_data() {
-  local output
-  output="$(run_catalog_parser "$@")" || return $?
+  local output line parser_status=0
+  # Copy only discovery diagnostics, never shell traces or installer output.
+  if [[ -n "${ios_log_file:-}" && "$1" == (seed|public-keys|candidates) ]]; then
+    output="$(run_catalog_parser "$@" 2> "$work_dir/parser.log")" || parser_status=$?
+    while IFS= read -r line; do
+      discovery_message "$line"
+    done < "$work_dir/parser.log"
+    (( parser_status == 0 )) || return "$parser_status"
+  else
+    output="$(run_catalog_parser "$@")" || return $?
+  fi
   if [[ "$output" == 'REJECT: '* ]]; then
-    print -ru2 -- "${output#REJECT: }"
+    if [[ "$1" == (seed|public-keys|candidates) ]]; then
+      discovery_message "${output#REJECT: }"
+    else
+      print -ru2 -- "${output#REJECT: }"
+    fi
     return 1
   fi
   [[ -z "$output" ]] || print -r -- "$output"
@@ -572,7 +671,7 @@ seed_catalog_readable() {
 }
 
 get_catalog_url() {
-  local candidate url root
+  local candidate url root previous=''
   root="$(seed_catalog_root)" || return 1
   local -aU candidates
   candidates=(
@@ -581,7 +680,13 @@ get_catalog_url() {
     "$root"/Versions/*/Resources/SeedCatalogs.plist(N)
   )
   for candidate in "${candidates[@]}"; do
-    if seed_catalog_readable "$candidate" && url="$(read_catalog_data seed "$candidate")" && [[ -n "$url" ]]; then
+    discovery_debug "Checking seed path $candidate"
+    seed_catalog_readable "$candidate" || continue
+    # Resources and Versions/Current often resolve to the same file.
+    [[ -n "$previous" && "$candidate" -ef "$previous" ]] && continue
+    previous="$candidate"
+    if url="$(read_catalog_data seed "$candidate")" && [[ -n "$url" ]]; then
+      discovery_debug "Using DeveloperSeed from $candidate"
       print -r -- "$url"
       return 0
     fi
@@ -665,8 +770,9 @@ is_valid_product_version() {
 # Consult Apple even after a native hit. Older catalogs can omit compatible builds.
 get_public_catalog_keys() {
   local lookup="$1/releases.json" compat
+  discovery_debug 'Looking up PublicAssetSets.macOS at https://gdmf.apple.com/v2/pmv'
   if ! fetch_apple_file 'https://gdmf.apple.com/v2/pmv' "$lookup"; then
-    print -u2 -- 'Warning: Apple release lookup unavailable. Public discovery is limited to this Mac’s catalog families.'
+    discovery_message 'Warning: Apple release lookup unavailable. Public discovery is limited to this Mac’s catalog families.'
     lookup=''
   fi
   compat="$(get_compat_version 2>/dev/null)" || compat=''
@@ -708,31 +814,46 @@ select_catalog_product() (
     fields=("${(@ps:\t:)row}")
     index=$fields[1]
     dist=$fields[3]
+    discovery_debug "Product $fields[2] distribution ${dist%%[?#]*}"
     if ! fetch_apple_file "$dist" "$dir/$index.dist"; then
-      print -u2 -- "Warning: could not fetch the distribution for $fields[2]."
+      discovery_message "Warning: could not fetch the distribution for $fields[2]."
       continue
     fi
     # An inactive AppleKIS entry may be unavailable. Resolution requires
     # metadata for every active component and never borrows from another ID.
     for (( j=4; j<=${#fields}; ++j )); do
       metadata="$dir/$index.$((j-4)).pkm"
-      [[ "$fields[$j]" != - ]] || continue
+      if [[ "$fields[$j]" == - ]]; then
+        discovery_debug "Product $fields[2] has no recognised metadata URL for component $((j-3))"
+        continue
+      fi
+      discovery_debug "Product $fields[2] package metadata ${fields[$j]%%[?#]*}"
       if ! fetch_apple_file "$fields[$j]" "$metadata"; then
+        discovery_debug "Product $fields[2] metadata transfer failed for component $((j-3))"
         /bin/rm -f "$metadata" || return 1
       fi
     done
     if result="$(read_catalog_data resolve "$dir" "$index" "$host" "$arch" 2>&1)"; then
+      discovery_debug "Product $fields[2] passed distribution and metadata checks for $host ($arch)"
       print -r -- "$result"
       return 0
     fi
-    print -u2 -- "Warning: skipping product $fields[2]. $result"
+    discovery_message "Warning: skipping product $fields[2]. $result"
   done
-  print -u2 -- 'No complete, compatible MobileDevice/CoreTypes product could be verified.'
+  discovery_message 'No complete, compatible MobileDevice/CoreTypes product could be verified.'
   return 1
 )
 
 installed_root() { print -r -- /; }
 install_lock_path() { print -r -- /private/tmp/.fetch-ios-pkgs.install.lock; }
+
+# The installer reopens verified files by path. A private child alone cannot
+# protect that path if another account can rename it in a shared TMPDIR.
+staging_parent_is_safe() {
+  local owner
+  [[ -d "$1" && ! -L "$1" && -k "$1" ]] || return 1
+  owner="$(/usr/bin/stat -f '%u' "$1")" && [[ "$owner" == 0 ]]
+}
 
 receipt_database() { /usr/sbin/pkgutil "$@"; }
 
@@ -1068,9 +1189,26 @@ restart_mobile_services() {
 fetch_ios_pkgs_main() (
   set -euo pipefail
 
-  local mode=install arg
-  for arg in "$@"; do
+  local mode=install arg ios_debug=0 ios_log_file=''
+  while (( $# )); do
+    arg="$1"
+    shift
     case "$arg" in
+      --debug)
+        if (( ios_debug )); then
+          print -u2 -- 'Specify --debug only once.'
+          return 2
+        fi
+        ios_debug=1
+        if (( $# )) && [[ "$1" != -* ]]; then
+          if [[ "${1:l}" != *.(log|txt) ]]; then
+            print -u2 -- 'Use a .log or .txt file after --debug.'
+            return 2
+          fi
+          ios_log_file="$1"
+          shift
+        fi
+        ;;
       --dry-run|--download-only)
         if [[ "$mode" != install ]]; then
           print -u2 -- 'Choose only one of --dry-run or --download-only.'
@@ -1085,33 +1223,43 @@ fetch_ios_pkgs_main() (
 
   local PATH=/usr/bin:/bin:/usr/sbin:/sbin
   umask 077
+  if [[ -n "$ios_log_file" ]]; then
+    open_discovery_log "$ios_log_file" || return 1
+    print -ru2 -- "Discovery log: $ios_log_file"
+  fi
+  discovery_debug "Mode $mode, Zsh $ZSH_VERSION"
   local kernel_name macos_name macos_version hardware_architecture catalog_url public_url selection work_dir
-  local public_keys key public_file
+  local public_keys key public_file work_parent=/private/tmp
   local target_dir="$HOME/Downloads" download_dir='' publish_dir='' lock_dir='' install_lock='' pending_lock
   local -a selected catalogs INSTALLER_CMD LAUNCHCTL_CMD names urls sizes digests roles
   local pkg_name pkg_url size digest index mobile_name apple_kis_url=''
   if ! kernel_name="$(get_kernel_name)" || [[ "$kernel_name" != Darwin ]] || ! macos_name="$(get_macos_name)" ||
      [[ "$macos_name" != (macOS|'Mac OS X'|'Mac OS X Server'|'OS X') ]]; then
-    print -u2 -- 'Could not verify a macOS host. Refusing to select device support packages.'
+    discovery_message 'Could not verify a macOS host. Refusing to select device support packages.'
     return 1
   fi
   if ! macos_version="$(get_macos_version)" || ! is_valid_product_version "$macos_version"; then
-    print -u2 -- "Failed to determine a valid macOS product version."
+    discovery_message 'Failed to determine a valid macOS product version.'
     return 1
   fi
   if [[ "$macos_version" == 10.[0-9](|.*) ]]; then
-    print -u2 -- 'This script requires OS X 10.10 or later for JavaScript for Automation.'
+    discovery_message 'This script requires OS X 10.10 or later for JavaScript for Automation.'
     return 1
   fi
   if ! hardware_architecture="$(get_hardware_architecture)" ||
      [[ "$hardware_architecture" != arm64 && "$hardware_architecture" != x86_64 ]] ||
      [[ "$hardware_architecture" == arm64 && "$macos_version" == 10.* ]]; then
-    print -u2 -- "Failed to determine a supported hardware architecture."
+    discovery_message 'Failed to determine a supported hardware architecture.'
     return 1
   fi
   printf 'macOS version: %s\nHardware architecture: %s\n\n' "$macos_version" "$hardware_architecture"
+  discovery_debug "Target $macos_name $macos_version ($hardware_architecture)"
 
-  work_dir="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/fetch-ios-pkgs.XXXXXXXX")" || return 1
+  if ! staging_parent_is_safe "$work_parent"; then
+    discovery_message "Cannot verify $work_parent for private package staging. Stopping before discovery."
+    return 1
+  fi
+  work_dir="$(/usr/bin/mktemp -d "$work_parent/fetch-ios-pkgs.XXXXXXXX")" || return 1
   trap '[[ -z "$publish_dir" ]] || /bin/rm -rf "$publish_dir"
         [[ -z "$lock_dir" ]] || /bin/rmdir "$lock_dir" 2>/dev/null || true
         [[ -z "$install_lock" ]] || /bin/rmdir "$install_lock" 2>/dev/null || true
@@ -1119,13 +1267,14 @@ fetch_ios_pkgs_main() (
   echo 'Checking Apple software catalogs...'
   if catalog_url="$(get_catalog_url)" && [[ -n "$catalog_url" ]]; then
     print -r -- "DeveloperSeed: $catalog_url"
+    discovery_debug "Fetching seed.plist from ${catalog_url%%[?#]*}"
     if fetch_apple_file "$catalog_url" "$work_dir/seed.plist"; then
       catalogs+=("$work_dir/seed.plist")
     else
-      print -u2 -- 'Warning: native catalog unavailable.'
+      discovery_message 'Warning: native catalog unavailable.'
     fi
   else
-    print -u2 -- 'Optional seed catalog skipped: no usable native DeveloperSeed URL. Checking public catalogs.'
+    discovery_message 'Optional seed catalog skipped: no usable native DeveloperSeed URL. Checking public catalogs.'
   fi
   public_keys="$(get_public_catalog_keys "$work_dir" "$macos_version")" || return 1
   for key in "${(@f)public_keys}"; do
@@ -1133,19 +1282,23 @@ fetch_ios_pkgs_main() (
     public_url="https://swscan.apple.com/content/catalogs/others/index-$key.merged-1.sucatalog"
     public_file="$work_dir/public-$key.plist"
     print -r -- "Production: $public_url"
+    discovery_debug "Fetching public-$key.plist from $public_url"
     if fetch_apple_file "$public_url" "$public_file"; then
       catalogs+=("$public_file")
     else
-      print -u2 -- "Warning: production catalog $key unavailable. Catalog coverage may be incomplete."
+      discovery_message "Warning: production catalog $key unavailable. Catalog coverage may be incomplete."
     fi
   done
-  (( ${#catalogs} )) || { print -u2 -- 'No Apple catalogs available.'; return 1; }
+  discovery_debug "Catalogs downloaded: ${#catalogs}"
+  (( ${#catalogs} )) || { discovery_message 'No Apple catalogs available.'; return 1; }
 
   selection="$(select_catalog_product "$work_dir" "$macos_version" "$hardware_architecture" "${catalogs[@]}")" || return 1
   selected=("${(@f)selection}")
   (( ${#selected} == 5 || ${#selected} == 6 )) || return 1
   mobile_name="$selected[5]"
   apple_kis_url="${selected[6]:-}"
+  discovery_debug "Selected $selected[1] ($selected[2]): CoreTypes.pkg, $mobile_name${apple_kis_url:+, AppleKIS.pkg}"
+  [[ -n "$apple_kis_url" ]] || discovery_debug 'AppleKIS is inactive or absent for this target.'
   printf '\nSelected product: %s\nPostDate: %s\n' "$selected[1]" "$selected[2]"
   printf 'CoreTypes URL:\n%s\nMobileDevice URL:\n%s\n' "$selected[3]" "$selected[4]"
   [[ -z "$apple_kis_url" ]] || printf 'AppleKIS URL:\n%s\n' "$apple_kis_url"
