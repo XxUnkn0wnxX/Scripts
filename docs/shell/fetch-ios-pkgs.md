@@ -6,6 +6,8 @@
 
 Find the newest complete Apple device-support package set the script can verify for this Mac. The script downloads directly from Apple over HTTPS and installs locally. Package discovery needs internet access. You can also restart device support offline with `--restart`. Neither action requires a connected iPhone, a seed file or a running Software Update service.
 
+**Credit** — This script builds on [bogdanw’s original MacRumors post](https://forums.macrumors.com/threads/itunes-software-updates.2416893/page-3?post=33894235#post-33894235), which showed how to use Apple’s seed catalog to find the MobileDevice and CoreTypes downloads.
+
 > [!WARNING]
 > The default command and `--restart` can interrupt device connections. Wait for any iPhone update, restore, sync or pairing to finish before running either.
 
