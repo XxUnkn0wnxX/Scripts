@@ -1,0 +1,30 @@
+# Mobile device package overhaul
+
+[Checklist](PLAN_checklist.md) · [Handoff](PLAN_handoff.md) · [Script](../../../shell/fetch-ios-pkgs.zsh) · [Guide](../../../docs/shell/fetch-ios-pkgs.md)
+
+Keep one self-contained Zsh script and the four existing CLI paths. Find the newest verifiably compatible Apple package set in the catalogs checked, reinstall equal versions and upgrade older installations. Never interrogate a phone, change seed settings, install real packages or operate live services during development.
+
+## G01 · Verify the starting point
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T01.01 | Obtain three independent reviews of the approach, resolve objections and confirm agreement before implementation. Keep the shared plan and mirrored acceptance checks under parent control. |
+| T01.02 | After review, measure the existing offline suite, cover confirmed gaps in current behavior and verify it against the unchanged script before replacing behavior. Preserve the source guard, CLI, package ordering, failure handling and simulated service recovery. |
+
+## G02 · Select and protect one complete set
+
+All implementation depends on G01. One writer integrates the shared script. Tests consume agreed interfaces and the public CLI.
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T02.01 | Check the host seed and an independent official production catalog even on a native hit. Handle missing, bad or unavailable sources with diagnostics, deduplicate equivalent products and avoid conflicting records. Use actual package URLs, numeric OS bounds, real hardware architecture including Rosetta, Apple distribution and package metadata. Support both known names and verified renames. Choose the newest compatible complete set, with deterministic ties and a fallback to the last verifiable offering. Avoid evaluating Apple's JavaScript. Respect declared AppleKIS rules, including changes from 13, with only a narrowly recognised fallback. Separate offer visibility for existing installs from hard requirements. Reject unknown eligibility, mismatched components and ambiguous sets. Do not assume another catalog listing alone confers support. |
+| T02.02 | For the selected set, compare each applicable component against relevant installed receipt history by package family and numeric version. Cross-check installed framework versions against matching metadata where available. Allow absent, older and equal installs. Stop the entire install before any component changes on downgrade or uncertain ordering. Explain comparisons in dry runs. Allow downloads independently of installed state. Never write receipts or add confirmation, force or override switches. |
+| T02.03 | Require trusted Apple HTTPS sources, bounded retries, staged size and catalog digest checks and Apple installer signature validation. Preserve previous files on failed transfers or verification. Avoid installing from changeable public download paths. Install CoreTypes, MobileDevice and applicable AppleKIS in order, retaining the existing privilege messages and verified restart flow only after successful installation. Keep dry runs metadata-only and download-only unprivileged. |
+
+## G03 · Verify, document and deliver
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T03.01 | After integration, test the actual CLI and failure boundaries with offline fixtures. Exercise older and newer Intel, native ARM and Rosetta, catalog fallback, compatibility, dynamic components, version ordering, trust failures and service isolation. Run the complete affected suite, syntax and focused cross-shell checks. Verify discovery against Apple metadata without package installation, recording hardware and simulation limits. |
+| T03.02 | After behavior stabilizes, update the linked guide with concise commands, compatibility, safety, troubleshooting and collapsible test details. Check links and historical claims. Obtain an independent review of integrated code, tests and documentation, close findings and confirm the final evidence. |
+| T03.03 | After all preceding gates, review the scoped diff and privacy, commit once and push only develop at the end. Verify the remote ref and unchanged master. Record post-publication verification in the delivery report. |

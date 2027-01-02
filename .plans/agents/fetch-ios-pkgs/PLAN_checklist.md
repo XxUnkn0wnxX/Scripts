@@ -1,0 +1,28 @@
+# Mobile device package acceptance
+
+[Plan](PLAN.md) · [Handoff](PLAN_handoff.md) · [Audit](PLAN_audit.md)
+
+## G01 · Verify the starting point
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T01.01 | Three reviews agree after resolving findings, before implementation. |
+| [x] | T01.02 | Measured offline baseline and current-behavior coverage pass with the unchanged script. Original 94 passed in 11.61 s, expanded 99 passed in 13.15 s. |
+
+## G02 · Select and protect one complete set
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T02.01 | Multiple catalogs, trusted metadata, compatibility, naming, AppleKIS, ordering, fallback and ambiguity covered for one coherent product. |
+| [x] | T02.02 | Read-only family and framework checks allow installs, upgrades and reinstalls, block downgrades and uncertainty, report in dry runs and permit downloads. |
+| [x] | T02.03 | Trusted transport, retries, integrity, Apple signer, staging, ordered installation and restart boundaries verified. |
+
+## G03 · Verify, document and deliver
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T03.01 | Offline suite, syntax, cross-shell and metadata checks pass with host and simulation limits stated. |
+| [x] | T03.02 | Polished guide, test instructions, links and independent final review of code, tests and documentation complete. |
+| [ ] | T03.03 | Reviewed change committed and pushed to develop only. Remote verification belongs in the delivery report. |
+
+This is the pre-publication snapshot. The final delivery report records the pushed commit and remote branch checks.

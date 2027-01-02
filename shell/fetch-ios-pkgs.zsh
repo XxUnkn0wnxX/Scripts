@@ -7,188 +7,533 @@ usage() {
   cat <<'USAGE'
 Usage: fetch-ios-pkgs.zsh [--dry-run | --download-only]
 
-No arguments     Show links, download selected packages, install CoreTypes then
+No arguments     Verify versions, download packages, install CoreTypes then
                  MobileDevice and AppleKIS when applicable, and attempt restart.
---dry-run        Fetch the catalog and show the selected product and links only.
---download-only  Show links and download selected packages to ~/Downloads only.
+--dry-run        Check Apple metadata and installed versions without installing.
+--download-only  Verify and save packages in ~/Downloads without installing.
 -h, --help       Show this help without fetching anything.
 
+Equal versions reinstall. Downgrades or uncertain comparisons block installation.
 The system's SeedCatalogs.plist is read only. Requires macOS 10.10 or later
 with JavaScript for Automation and Foundation available through osascript.
 Apple packages have their own macOS requirements; see docs/shell/fetch-ios-pkgs.md.
 USAGE
 }
 
-# Built-in JXA/Foundation parses XML and binary plists without an added runtime.
-# Keep this ES5-compatible for the JavaScript engine shipped with OS X 10.10.
+# JXA/Foundation keeps plist and XML parsing native, including on older Macs.
+# All downloaded code is data. Match only known Apple distribution predicates.
 read_catalog_data() {
-  /usr/bin/osascript -l JavaScript - "$@" <<'JXA'
+  local output
+  output="$(/usr/bin/osascript -l JavaScript - "$@" <<'JXA'
 ObjC.import('Foundation');
 
-function diagnostic(level, message) {
-    $.NSFileHandle.fileHandleWithStandardError.writeData(
-        $(level + ': ' + message + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+function fail(message) { throw new Error(message); }
+function check(ok, message) { if (!ok) fail(message); }
+function warn(message) { console.log('Warning: ' + message); }
+function dict(v) { return v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date); }
+function readText(file) {
+    var text = $.NSString.stringWithContentsOfFileEncodingError(file, $.NSUTF8StringEncoding, null);
+    check(!text.isNil(), 'Cannot read ' + file);
+    return ObjC.unwrap(text);
 }
-
-function warn(message) {
-    diagnostic('Warning', message);
+function save(file, value) {
+    check($(value).writeToFileAtomicallyEncodingError(file, true, $.NSUTF8StringEncoding, null),
+          'Cannot write ' + file);
 }
-
-function dictionary(value) {
-    return value && typeof value === 'object' && !Array.isArray(value) &&
-        !(value instanceof Date);
+function plist(file) {
+    var data = $.NSData.dataWithContentsOfFile(file);
+    check(!data.isNil(), 'Cannot read plist: ' + file);
+    return plistData(data, file);
 }
-
-function urlInfo(value) {
-    if (typeof value !== 'string' || /[\x00-\x20\x7f]/.test(value) ||
-        !/^https?:\/\//i.test(value)) return null;
-    var url = $.NSURL.URLWithString(value);
-    if (url.isNil() || !ObjC.unwrap(url.host)) return null;
-    return {url: value, name: ObjC.unwrap(url.lastPathComponent)};
+function plistData(data, file) {
+    var object = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(data, 0, null, null);
+    check(!object.isNil(), 'Malformed plist: ' + file);
+    var root = ObjC.deepUnwrap(object);
+    check(dict(root), 'Expected a plist dictionary: ' + file);
+    return root;
 }
-
-function hostInfo(value) {
-    if (typeof value !== 'string' || !/^\d+(?:\.\d+)+$/.test(value)) return null;
-    var parts = value.split('.').map(function (part) { return Number(part); });
-    return {value: value, modern: parts[0] >= 13};
+function xml(file, rootName) {
+    var source = readText(file);
+    check(!/<!DOCTYPE|<!ENTITY/i.test(source), 'Unexpected XML declaration');
+    var doc = $.NSXMLDocument.alloc.initWithXMLStringOptionsError($(source),
+        $.NSXMLNodeLoadExternalEntitiesNever, null);
+    check(!doc.isNil() && ObjC.unwrap(doc.rootElement.name) === rootName, 'Invalid ' + rootName + ' XML');
+    return doc.rootElement;
 }
-
-function run(argv) {
-    var data = $.NSData.dataWithContentsOfFile(argv[1]);
-    if (data.isNil()) throw new Error('Cannot read plist: ' + argv[1]);
-    var error = Ref();
-    var native = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(
-        data, 0, null, error);
-    if (native.isNil()) throw new Error('Malformed plist: ' + argv[1]);
-    var root = ObjC.deepUnwrap(native);
-    if (!dictionary(root)) throw new Error('Expected a plist dictionary.');
-
-    if (argv[0] === 'seed') {
-        var seed = urlInfo(root.DeveloperSeed);
-        if (!seed) throw new Error('Missing or invalid DeveloperSeed catalog URL.');
-        return seed.url.replace(/\.gz$/, '');
+function attr(node, key) {
+    var value = node.attributeForName(key);
+    return value.isNil() ? null : ObjC.unwrap(value.stringValue);
+}
+function content(node) { return ObjC.unwrap(node.stringValue).trim(); }
+function children(node, name) {
+    var list = node.elementsForName(name), result = [];
+    for (var i = 0; i < list.count; ++i) result.push(list.objectAtIndex(i));
+    return result;
+}
+function one(node, name) {
+    var found = children(node, name);
+    check(found.length === 1, 'Expected one ' + name);
+    return found[0];
+}
+function validVersion(value) {
+    return typeof value === 'string' && /^[0-9]+(?:\.[0-9]+)*$/.test(value);
+}
+// Decimal strings avoid octal interpretation and rounding long version fields.
+function compare(a, b) {
+    check(validVersion(a) && validVersion(b), 'Cannot compare versions ' + a + ' and ' + b);
+    var left = a.split('.'), right = b.split('.');
+    for (var i = 0; i < Math.max(left.length, right.length); ++i) {
+        var x = (left[i] || '0').replace(/^0+/, ''), y = (right[i] || '0').replace(/^0+/, '');
+        if (x.length !== y.length) return x.length > y.length ? 1 : -1;
+        if (x !== y) return x > y ? 1 : -1;
     }
+    return 0;
+}
+function appleURL(value) {
+    if (typeof value !== 'string' || /[\x00-\x20\x7f\\]/.test(value) ||
+        !/^https?:\/\/(?:swscan|swdist|swcdn|updates\.cdn)\.apple\.com\//.test(value)) return null;
+    return value.replace(/^http:/, 'https:');
+}
+function basename(value) {
+    return typeof value === 'string' ? value.split(/[?#]/)[0].split('/').pop() : '';
+}
+function packageInfo(pkg) {
+    var name = basename(pkg.URL);
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*\.pkg$/.test(name)) return null;
+    return {name:name, url:appleURL(pkg.URL), meta:appleURL(pkg.MetadataURL),
+            size:pkg.Size, digest:pkg.Digest};
+}
 
-    var host = hostInfo(argv[2]);
-    if (!host) throw new Error('Missing or invalid macOS product version.');
-    if (!dictionary(root.Products)) throw new Error('Catalog has no Products dictionary.');
-    var candidates = [], unrecognisedProducts = [];
-    Object.keys(root.Products).sort().forEach(function (id) {
-        var product = root.Products[id];
-        if (!dictionary(product) || !Array.isArray(product.Packages)) return;
-        var mobile = [], core = [], appleKIS = [], unrecognisedMobile = [];
-        var duplicate = false, invalid = false;
-        product.Packages.forEach(function (pkg) {
-            if (!dictionary(pkg)) return;
-            var info = urlInfo(pkg.URL);
-            if (!info) {
-                // Mention a broken URL when it appears to identify a wanted package.
-                if (typeof pkg.URL === 'string' &&
-                    /(?:MobileDeviceOnDemand(?:Package)?|CoreTypes)\.pkg(?:[?#]|$)/.test(pkg.URL)) {
-                    invalid = true;
-                }
-                if (host.modern && typeof pkg.URL === 'string' &&
-                    /AppleKIS\.pkg(?:[?#]|$)/.test(pkg.URL)) {
-                    invalid = true;
-                }
+function candidates(dir, catalogs) {
+    var seen = Object.create(null), bad = Object.create(null);
+    catalogs.forEach(function (file) {
+        var products;
+        try {
+            products = plist(file).Products;
+            check(dict(products), 'No Products dictionary');
+        } catch (e) { warn('Skipping catalog: ' + e.message); return; }
+        Object.keys(products).forEach(function (id) {
+            var p = products[id];
+            if (!dict(p) || !Array.isArray(p.Packages)) { bad[id] = true; return; }
+            var packages = p.Packages.filter(dict).map(packageInfo).filter(Boolean);
+            if (!packages.some(function (pkg) { return pkg.name === 'CoreTypes.pkg'; })) {
+                bad[id] = true;
+                if (packages.some(function (pkg) { return /^MobileDeviceOnDemand/.test(pkg.name); }))
+                    warn('Skipping incomplete product ' + JSON.stringify(id) + ': missing CoreTypes.pkg.');
                 return;
             }
-            var list;
-            if (info.name === 'CoreTypes.pkg') list = core;
-            else if (info.name === 'MobileDeviceOnDemand.pkg' ||
-                     info.name === 'MobileDeviceOnDemandPackage.pkg') list = mobile;
-            else if (/^MobileDevice.*\.pkg$/.test(info.name)) {
-                if (unrecognisedMobile.indexOf(info.name) === -1) unrecognisedMobile.push(info.name);
-                return;
+            try {
+                check(/^[A-Za-z0-9_-]+$/.test(id), 'Invalid product ID');
+                check(p.PostDate instanceof Date && isFinite(p.PostDate.getTime()), 'Invalid PostDate');
+                var dist = p.Distributions && appleURL(p.Distributions.English || p.Distributions.en);
+                check(dist && /\.dist$/.test(basename(dist)), 'Missing or unsafe distribution URL');
+                var unique = [], keys = Object.create(null);
+                packages.forEach(function (pkg) {
+                    var key = JSON.stringify(pkg);
+                    if (keys[key]) { warn('Product ' + id + ': duplicate package URLs were deduplicated.'); return; }
+                    keys[key] = true;
+                    unique.push(pkg);
+                });
+                unique.sort(function (a,b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+                check(unique.length >= 2 && unique.length <= 8, 'Incomplete or unexpected package set');
+                var entry = {id:id, date:p.PostDate.toISOString().replace('.000Z','Z'), dist:dist, packages:unique};
+                if (seen[id] && JSON.stringify(seen[id]) !== JSON.stringify(entry)) fail('Conflicting catalogs');
+                seen[id] = entry;
+            } catch (e) {
+                bad[id] = true;
+                warn('Skipping product ' + JSON.stringify(id) + ': ' + e.message);
             }
-            else if (host.modern && info.name === 'AppleKIS.pkg') list = appleKIS;
-            else return;
-            if (list.some(function (entry) { return entry.url === info.url; })) duplicate = true;
-            else list.push(info);
         });
-        if (!mobile.length && !core.length && !appleKIS.length && !invalid) return;
-        var reason = '';
-        if (!id || /[\x00-\x1f\x7f]/.test(id)) reason = 'invalid product ID';
-        else if (invalid) reason = 'invalid package URL';
-        else if (mobile.length > 1) reason = 'ambiguous MobileDevice package URLs';
-        else if (core.length > 1) reason = 'ambiguous CoreTypes package URLs';
-        else if (host.modern && appleKIS.length > 1) reason = 'ambiguous AppleKIS package URLs';
-        else if (!(product.PostDate instanceof Date) || !isFinite(product.PostDate.getTime())) {
-            reason = 'missing or invalid PostDate';
+    });
+    var list = Object.keys(seen).filter(function (id) {
+        if (bad[id]) warn('Discarding conflicting catalog records for ' + id);
+        return !bad[id];
+    }).map(function (id) { return seen[id]; });
+    list.sort(function (a,b) {
+        return Date.parse(b.date) - Date.parse(a.date) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    });
+    check(list.length, 'No complete device support products in the available catalogs.');
+    save(dir + '/candidates.json', JSON.stringify(list));
+    return list.map(function (p, i) {
+        if (i && p.date === list[i-1].date) warn('Equal PostDate values. Trying ascending product ID.');
+        return [i, p.id, p.dist].concat(p.packages.map(function (pkg) {
+            return pkg.meta && /\.pkm$/.test(basename(pkg.meta)) ? pkg.meta : '-';
+        })).join('\t');
+    }).join('\n');
+}
+
+// Match full function bodies, including the failure branch. An extra condition,
+// a different return value or a newly introduced installer check is not safe to guess.
+function predicates(root, choice, host) {
+    var script = children(root, 'script').map(function (node) {
+        knownStructure(node, [], []);
+        var source = content(node);
+        // A line break after return changes its value. Keep literal contents
+        // and word boundaries intact when normalising the formatting.
+        check(!/\breturn[^\S\r\n\u2028\u2029]*[\r\n\u2028\u2029]/.test(source),
+              'Unexpected line break after return');
+        return source.replace(/(["'])([^"'\\\r\n]*)\1|["']|\s+/g, function (token, quote, literal, offset) {
+            if (quote) return "'" + literal + "'";
+            check(token !== '"' && token !== "'", 'Unrecognised script literal');
+            // Do not turn separated tokens into a word, operator or decimal.
+            var adjacent = source.charAt(offset-1) + source.charAt(offset+token.length);
+            return /\w\w|[<>]=|\|\||\d\.|\.\d/.test(adjacent) ? ' ' : '';
+        });
+    }).join('');
+    function consume(pattern, reason) {
+        var match = pattern.exec(script);
+        check(match, 'Unrecognised ' + reason);
+        script = script.slice(match[0].length);
+        return match;
+    }
+    knownStructure(one(root,'volume-check'), ['script'], []);
+    check(attr(one(root,'volume-check'),'script') === 'VolumeCheck()' &&
+          !children(root,'installation-check').length, 'Unsupported installation check');
+    consume(/^function VolumeCheck\(prefix\)\{var myTargetSystemVersion=\(my\.target\.systemVersion\|\|system\.files\.plistAtPath\(my\.target\.mountpoint\+'\/System\/Library\/CoreServices\/SystemVersion\.plist'\)\);/, 'volume check');
+    var count = 0;
+    while (script.indexOf('if(') === 0) {
+        var gate = consume(/^if\(!myTargetSystemVersion\|\|system\.compareVersions\(myTargetSystemVersion\.ProductVersion,'([0-9.]+)'\)([<>]=?)0\)\{my\.result\.message=system\.localizedStringWithFormat\('ERROR_[A-Za-z0-9_]+','[0-9.]+'\);my\.result\.type='Fatal';return false;\}/, 'macOS requirement');
+        var delta = compare(host, gate[1]);
+        check(!({'<':delta<0, '>':delta>0, '<=':delta<=0, '>=':delta>=0})[gate[2]],
+              'Incompatible macOS ' + host + ' (excluded ' + gate[2] + ' ' + gate[1] + ')');
+        ++count;
+    }
+    check(count, 'Missing macOS requirement');
+    consume(/^return true;\}/, 'volume check result');
+    // Visibility suppresses the offer on an up-to-date Mac. Equality must allow reinstallation.
+    check(attr(choice,'visible') === 'Plist0(my.target.mountpoint)', 'Unknown offer predicate');
+    var visibility = consume(/^function Plist0\(prefix\)\{var plist=system\.files\.plistAtPath\(prefix\+'\/System\/Library\/PrivateFrameworks\/MobileDevice\.framework\/Versions\/A\/Resources\/Info\.plist'\);if\(!plist\)\{return true;\}var plistKeyValue=plist\['CFBundleVersion'\];if\(!plistKeyValue\)\{return true;\}if\(system\.compareVersions\(plistKeyValue,'([0-9.]+)'\)>=0\)\{return false;\}return true;\}/, 'framework visibility check');
+    check(validVersion(visibility[1]), 'Invalid framework version');
+    var kisActive = null;
+    if (script) {
+        // An unquoted JS number such as 13.10 would lose its trailing zero.
+        // Accept simple numeric bounds and quoted dotted version strings.
+        var kis = consume(/^function Script1\(prefix\)\{if\(system\.compareVersions\(system\.version\.ProductVersion,(?:'([0-9.]+)'|([1-9][0-9]*(?:\.[0-9])?))\)(>=|>|<=|<)0\)\{return true;\}return false;\}/, 'component predicate');
+        var cmp = compare(host, kis[1] || kis[2]);
+        kisActive = ({'>=':cmp>=0, '>':cmp>0, '<=':cmp<=0, '<':cmp<0})[kis[3]];
+    }
+    check(script === '', 'Additional unknown distribution code');
+    return {mobile:visibility[1], kis:kisActive};
+}
+
+function packageRole(id) {
+    var m = /^com\.apple\.pkg\.(MobileDeviceOnDemand|MobileDeviceSU2|CoreTypes|AppleKIS)\.([A-Za-z0-9]+)$/.exec(id);
+    check(m, 'Unknown package identifier ' + id);
+    return {role:m[1].indexOf('MobileDevice') === 0 ? 'MobileDevice' : m[1], build:m[2]};
+}
+// Only use system bundle locations under known Apple trees. Compare these
+// records again with the signed PackageInfo, independently of offer visibility.
+function bundleVersions(info, role) {
+    var result = [], found = Object.create(null);
+    children(info, 'bundle-version').forEach(function (section) {
+        children(section, 'bundle').forEach(function (item) {
+            var id = attr(item, 'id'), ver = attr(item, 'CFBundleVersion');
+            var path = (attr(item, 'path') || '').replace(/^\.\//, '/').replace(/^\/Library\/Apple\//, '/');
+            check(/^com\.apple\.[\w.-]+$/.test(id) && !found[id] && validVersion(ver),
+                  'Invalid or duplicate bundle version for ' + id);
+            check(/^\/System\/Library\/(?:PrivateFrameworks|CoreServices|Extensions)\/[A-Za-z0-9_./-]+$/.test(path) &&
+                  !/(?:^|\/)\.{1,2}(?:\/|$)|\/\//.test(path), 'Unrecognised bundle location for ' + id);
+            if (/\.framework(?:\/Versions\/[A-Za-z0-9]+)?$/.test(path)) {
+                path += '/Resources/Info.plist';
+            } else {
+                check(/\.(bundle|kext|app|xpc)$/.test(path), 'Unrecognised bundle type for ' + id);
+                path += '/Contents/Info.plist';
+            }
+            found[id] = true;
+            result.push({identifier:id, version:ver, path:path});
+        });
+    });
+    check(result.length, 'Missing bundle metadata for ' + role);
+    if (role === 'CoreTypes') check(found['com.apple.MobileDevices'], 'Missing MobileDevices version');
+    if (role === 'AppleKIS')
+        check(found['com.apple.DeviceInterface'] && found['com.apple.AppleDeviceInterfaceClient'],
+              'Missing AppleKIS bundle versions');
+    return result.sort(function (a,b) {return a.identifier < b.identifier ? -1 : 1;});
+}
+
+function knownStructure(node, attributes, elements) {
+    var attrs = node.attributes, i;
+    for (i = 0; i < attrs.count; ++i) {
+        var key = ObjC.unwrap(attrs.objectAtIndex(i).name);
+        check(attributes.indexOf(key) !== -1, 'Unknown distribution attribute: ' + key);
+    }
+    for (i = 0; i < node.childCount; ++i) {
+        var child = node.childAtIndex(i);
+        if (child.kind === $.NSXMLElementKind)
+            check(elements.indexOf(ObjC.unwrap(child.name)) !== -1, 'Unknown distribution requirement');
+    }
+}
+function resolve(dir, index, host, arch) {
+    check(validVersion(host) && host.indexOf('.') > 0 && /^(x86_64|arm64)$/.test(arch), 'Unknown host');
+    var product = JSON.parse(readText(dir + '/candidates.json'))[index];
+    var root = xml(dir + '/' + index + '.dist', 'installer-gui-script');
+    knownStructure(root, ['minSpecVersion'], ['options','title','volume-check','pkg-ref','tags','platforms',
+                   'choices-outline','choice','script','localization']);
+    check(attr(root,'minSpecVersion') === '1', 'Unknown distribution specification');
+    // The known Apple distributions list i386 for both legacy platforms,
+    // including on ARM. Only hostArchitectures describes the supported CPUs.
+    if (children(root,'platforms').length) {
+        var platforms = one(root,'platforms');
+        knownStructure(platforms, [], ['client','server']);
+        ['client','server'].forEach(function (name) {
+            var platform = one(platforms, name);
+            knownStructure(platform, ['arch'], []);
+            check(attr(platform,'arch') === 'i386' && !content(platform), 'Unknown platform requirement');
+        });
+    }
+    var choice = one(root,'choice'), options = one(root,'options');
+    knownStructure(options, ['hostArchitectures','customize','visibleOnlyForPredicate'], []);
+    knownStructure(choice, ['id','title','description','description-mime-type','secondaryDescription',
+                   'suDisabledGroupID','start_selected','versStr','visible'], ['pkg-ref']);
+    var cpus = (attr(options,'hostArchitectures') || '').split(',').map(function (s) {return s.trim();});
+    check(cpus.indexOf(arch) !== -1, 'Unsupported host architecture ' + arch);
+    check(attr(choice,'start_selected') === 'true' && attr(choice,'id'), 'Unknown choice conditions');
+    var outlines = children(root,'choices-outline');
+    check(outlines.length, 'Missing choice outline');
+    outlines.forEach(function (group) {
+        knownStructure(group, ['ui'], ['line']);
+        var line = one(group,'line');
+        knownStructure(line, ['choice'], []);
+        check(attr(line,'choice') === attr(choice,'id'), 'Unknown choice outline');
+    });
+    var rules = predicates(root, choice, host);
+    var wanted = Object.create(null), build, byId = Object.create(null), inactive = Object.create(null);
+    var linkedKIS = false;
+    children(choice,'pkg-ref').forEach(function (ref) {
+        knownStructure(ref, ['id','auth','packageIdentifier','active','version','installKBytes'], []);
+        var id = attr(ref,'id'), part = packageRole(id), role = part.role, name = content(ref);
+        check(!byId[id] && (!build || part.build === build) && attr(ref,'packageIdentifier') === id,
+              'Duplicate or mismatched product identity');
+        build = part.build;
+        var active = attr(ref,'active');
+        check(active === null || (role === 'AppleKIS' && active === 'Script1(my.target.mountpoint)' &&
+              rules.kis !== null), 'Unknown component conditions');
+        if (role === 'AppleKIS') {
+            check(name === 'AppleKIS.pkg', 'Unexpected AppleKIS filename');
+            linkedKIS = active !== null;
         }
-        else if (!core.length) reason = 'missing CoreTypes.pkg';
-        else if (!mobile.length) {
-            if (unrecognisedMobile.length) {
-                // Only classify this as harmless after finding a strictly newer complete product.
-                unrecognisedProducts.push({id: id, date: product.PostDate, names: unrecognisedMobile});
+        byId[id] = {name:name, active:active};
+        if (active !== null && !rules.kis) { inactive[name] = true; return; }
+        var matches = [];
+        product.packages.forEach(function (pkg,j) { if (pkg.name === name) matches.push(j); });
+        check(matches.length === 1 && !wanted[role], 'Missing or ambiguous ' + role + ' package');
+        var j = matches[0], pkg = product.packages[j];
+        check(pkg.url && pkg.meta && typeof pkg.size === 'number' && pkg.size > 0 &&
+              Math.floor(pkg.size) === pkg.size && pkg.size < 9007199254740992 &&
+              typeof pkg.digest === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(pkg.digest),
+              'Invalid URL, size or digest for ' + name);
+        var info = xml(dir + '/' + index + '.' + j + '.pkm', 'pkg-info');
+        var version = attr(info,'version');
+        check(attr(info,'identifier') === id && validVersion(version) &&
+              (!attr(ref,'version') || attr(ref,'version') === version), 'Unverified package metadata for ' + name);
+        check((role === 'CoreTypes' && name === 'CoreTypes.pkg') ||
+              (role === 'AppleKIS' && name === 'AppleKIS.pkg') ||
+              (role === 'MobileDevice' && !/^(CoreTypes|AppleKIS)\.pkg$/i.test(name)),
+              'Conflicting component name ' + name);
+        pkg.id = id;
+        pkg.role = role;
+        pkg.version = version;
+        pkg.bundles = bundleVersions(info, role);
+        if (role === 'MobileDevice') {
+            // Current releases sometimes omit the primary framework from PKM.
+            // Retain the distribution's threshold separately in that case.
+            pkg.frameworkVersion = rules.mobile;
+            pkg.bundles.forEach(function (bundle) {
+                if (bundle.identifier === 'com.apple.mobiledevice')
+                    check(compare(bundle.version, rules.mobile) === 0, 'Conflicting MobileDevice versions');
+            });
+        }
+        byId[id].version = version;
+        wanted[role] = pkg;
+    });
+    check(linkedKIS === (rules.kis !== null), 'Unlinked AppleKIS predicate');
+    children(root,'pkg-ref').forEach(function (ref) {
+        knownStructure(ref, ['id','auth','installKBytes','version','packageIdentifier'], ['must-close']);
+        var item = byId[attr(ref,'id')], version = attr(ref,'version');
+        check(item && (!attr(ref,'packageIdentifier') || attr(ref,'packageIdentifier') === attr(ref,'id')) &&
+              (!version || !item.version || version === item.version) &&
+              (!content(ref) || content(ref) === item.name), 'Conflicting package declarations');
+    });
+    var core = wanted.CoreTypes, mobile = wanted.MobileDevice, kis = wanted.AppleKIS;
+    check(core && mobile, 'Missing MobileDevice/CoreTypes pair');
+    var selected = [core, mobile];
+    if (kis) selected.push(kis);
+    product.packages.forEach(function (pkg) {
+        check(inactive[pkg.name] || selected.indexOf(pkg) !== -1, 'Unrecognised or ambiguous package ' + pkg.name);
+    });
+    save(dir + '/selection.json', JSON.stringify({packages:selected}));
+    save(dir + '/downloads', selected.map(function (pkg) {
+        return [pkg.name, pkg.url, pkg.size, pkg.digest.toLowerCase()].join('\t');
+    }).join('\n') + '\n');
+    var fields = [product.id, product.date, core.url, mobile.url, mobile.name];
+    if (kis) fields.push(kis.url);
+    return fields.join('\n');
+}
+
+function verifyEmbedded(dir) {
+    JSON.parse(readText(dir + '/selection.json')).packages.forEach(function (pkg) {
+        var info = xml(dir + '/' + pkg.role + '/PackageInfo', 'pkg-info');
+        check(attr(info,'identifier') === pkg.id && attr(info,'version') === pkg.version,
+              pkg.name + ' does not match the selected package identity and version');
+        var bundles = bundleVersions(info, pkg.role);
+        check(JSON.stringify(bundles) === JSON.stringify(pkg.bundles), 'Bundle metadata mismatch for ' + pkg.name);
+    });
+}
+
+// A missing component is fine. A broken link or an inaccessible parent is
+// inconclusive. Avoid bridging NSError ** through Ref() on legacy JXA.
+function bundleExists(fm, file) {
+    if (fm.fileExistsAtPath(file)) return true;
+    var bundle = file.replace(/(?:\/Versions\/[^/]+)?\/(?:Resources|Contents)\/Info\.plist$/, '');
+    check(!fm.fileExistsAtPath(bundle), 'Installed bundle has no readable version: ' + file);
+    var child, parent = file;
+    do {
+        child = parent.slice(parent.lastIndexOf('/') + 1);
+        parent = parent.slice(0, parent.lastIndexOf('/')) || '/';
+    } while (parent !== '/' && !fm.fileExistsAtPath(parent));
+    var entries = fm.contentsOfDirectoryAtPathError(parent, null);
+    check(!entries.isNil() && !entries.containsObject($(child)), 'Cannot inspect ' + file);
+    return false;
+}
+
+// pkgutil emits one XML plist per match. Check the entire response against
+// an independent inventory so a partial query cannot look like a fresh Mac.
+function splitReceipts(folder) {
+    var pending = Object.create(null);
+    readText(folder + '.ids').trim().split('\n').forEach(function (id) {
+        check(/^com\.apple\.pkg\.[A-Za-z0-9._-]+$/.test(id), 'Invalid receipt identifier');
+        pending[id] = true;
+    });
+    var parts = readText(folder + '.xml').split('</plist>');
+    check(!parts.pop().trim(), 'Incomplete receipt data');
+    parts.forEach(function (part) {
+        var text = part.trim() + '</plist>';
+        var id = plistData($(text).dataUsingEncoding($.NSUTF8StringEncoding), 'receipt').pkgid;
+        check(pending[id], 'Unexpected or duplicate receipt: ' + id);
+        save(folder + '/' + id + '.plist', text);
+        delete pending[id];
+    });
+    check(!Object.keys(pending).length, 'Missing installed receipt data');
+}
+
+function receiptOrder(a, b) {
+    // Two observed versions of Apple's per-build package timestamp format.
+    var stamp = /^1\.0\.0\.0\.(?:1\.)?(\d{10})$/;
+    var x = stamp.exec(a), y = stamp.exec(b);
+    if (Boolean(x) !== Boolean(y)) return null;
+    return x && y ? compare(x[1], y[1]) : compare(a, b);
+}
+
+function compareInstalled(selection, folder, root) {
+    var fm = $.NSFileManager.defaultManager, files = fm.contentsOfDirectoryAtPathError(folder, null);
+    check(!files.isNil() && fm.fileExistsAtPath(root), 'Cannot inspect installed software');
+    var names = ObjC.deepUnwrap(files), blocked = false, messages = [];
+    JSON.parse(readText(selection)).packages.forEach(function (pkg) {
+        var newest = null, newer = false, older = false, equal = false, uncertain = false;
+        function observe(installed, available, label) {
+            var delta = compare(installed, available);
+            if (delta > 0) {
+                newer = true;
+                messages.push('  ' + label + ' ' + installed + ' is newer than ' + available);
+            } else if (delta < 0) older = true;
+            else equal = true;
+        }
+        var families = pkg.role === 'MobileDevice' ? ['MobileDeviceOnDemand','MobileDeviceSU2','MobileDeviceSU'] : [pkg.role];
+        names.forEach(function (file) {
+            var id = file.replace(/\.plist$/, '');
+            if (!families.some(function (name) {
+                var prefix = 'com.apple.pkg.' + name;
+                return id === prefix || id.indexOf(prefix + '.') === 0;
+            })) return;
+            var receipt = plist(folder + '/' + file);
+            check(receipt.pkgid === id && validVersion(receipt['pkg-version']), 'Invalid receipt for ' + id);
+            var version = receipt['pkg-version'];
+            // Every build must be comparable and safe, regardless of directory order.
+            var delta = receiptOrder(version, pkg.version);
+            if (delta === null) {
+                uncertain = true;
+                messages.push('  Incomparable receipt versions for ' + id + ': ' + version + ' and ' + pkg.version);
                 return;
             }
-            reason = 'missing MobileDevice package';
-        }
-        if (reason) {
-            warn('Skipping product ' + JSON.stringify(id) + ': ' + reason + '.');
-            return;
-        }
-        if (duplicate) warn('Product ' + id + ': duplicate package URLs were deduplicated.');
-        candidates.push({id: id, date: product.PostDate, core: core[0], mobile: mobile[0],
-            appleKIS: appleKIS.length ? appleKIS[0] : null});
+            if (delta > 0) {
+                newer = true;
+                messages.push('  ' + id + ' ' + version + ' is newer than ' + pkg.version);
+            } else if (delta === 0) equal = true;
+            if (newest === null || receiptOrder(version, newest) > 0) newest = version;
+        });
+        // A matching build and older history together still mean reinstall.
+        older = newest !== null && !equal && !newer;
+        var bundles = pkg.bundles.slice();
+        if (pkg.frameworkVersion && !bundles.some(function (b) {return b.identifier === 'com.apple.mobiledevice';}))
+            bundles.push({identifier:'com.apple.mobiledevice', version:pkg.frameworkVersion,
+                          path:'/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/Resources/Info.plist'});
+        bundles.forEach(function (bundle) {
+            ['', '/Library/Apple'].forEach(function (prefix) {
+                var file = root.replace(/\/$/, '') + prefix + bundle.path;
+                if (!bundleExists(fm, file)) return;
+                var actual = plist(file);
+                check(actual.CFBundleIdentifier === bundle.identifier, 'Unexpected bundle identity at ' + file);
+                observe(actual.CFBundleVersion, bundle.version, bundle.identifier);
+            });
+        });
+        blocked = blocked || newer || uncertain;
+        var action = newer ? 'BLOCKED downgrade' : uncertain ? 'BLOCKED uncertain version' :
+                     older ? 'upgrade' : equal ? 'reinstall' : 'install';
+        var summary = uncertain ? 'incomparable' : (newest || 'absent');
+        messages.push(pkg.role + ': ' + action + ' (receipt ' + summary + ', package ' + pkg.version + ')');
     });
-    candidates.sort(function (a, b) {
-        var delta = b.date.getTime() - a.date.getTime();
-        return delta || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    });
-    var selected = candidates[0];
-    unrecognisedProducts.forEach(function (product) {
-        var names = product.names.sort().map(function (name) { return JSON.stringify(name); }).join(', ');
-        if (selected && product.date.getTime() < selected.date.getTime()) {
-            diagnostic('Info', 'Skipped older package set ' + JSON.stringify(product.id) + ' (' + names +
-                '). Newer packages are available; no action is needed for this entry.');
-        } else {
-            warn('Could not use package set ' + JSON.stringify(product.id) +
-                ': unrecognised MobileDevice package filename' + (product.names.length > 1 ? 's ' : ' ') +
-                names + '.' + (selected ? ' The selected packages may not be the latest update.' : ''));
-        }
-    });
-    if (!selected) throw new Error('No valid MobileDevice/CoreTypes product found.');
-    if (candidates.length > 1 && selected.date.getTime() === candidates[1].date.getTime()) {
-        warn('Newest products have equal PostDate values; selected product ' + selected.id +
-             ' by ascending product ID. Device applicability has not been checked.');
+    if (blocked) fail(messages.join('\n') + '\nInstallation blocked by the installed versions.');
+    return messages.join('\n');
+}
+
+function perform(argv) {
+    switch (argv[0]) {
+    case 'seed':
+        var url = appleURL(plist(argv[1]).DeveloperSeed);
+        check(url && /^https:\/\/swscan\.apple\.com\//.test(url), 'Missing or invalid DeveloperSeed catalog URL.');
+        return url.replace(/\.gz$/, '');
+    case 'candidates': return candidates(argv[1], argv.slice(2));
+    case 'receipts': splitReceipts(argv[1]); return;
+    case 'resolve': return resolve(argv[1], argv[2], argv[3], argv[4]);
+    case 'compare': return compareInstalled(argv[1], argv[2], argv[3]);
+    case 'verify': verifyEmbedded(argv[1]); return;
+    default: fail('Unknown metadata operation');
     }
-    var result = [selected.id, selected.date.toISOString().replace('.000Z', 'Z'),
-        selected.core.url, selected.mobile.url, selected.mobile.name];
-    if (host.modern && selected.appleKIS) result.push(selected.appleKIS.url);
-    return result.join('\n');
+}
+// A known rejection (for example a newer product's OS requirement) should
+// print as an ordinary diagnostic, without osascript's script error boilerplate.
+function run(argv) {
+    try { return perform(argv); }
+    catch (e) { return 'REJECT: ' + e.message; }
 }
 JXA
+  )" || return $?
+  if [[ "$output" == 'REJECT: '* ]]; then
+    print -ru2 -- "${output#REJECT: }"
+    return 1
+  fi
+  [[ -z "$output" ]] || print -r -- "$output"
 }
 
 seed_catalog_readable() {
   [[ -f "$1" && -r "$1" ]]
 }
 
-locate_seed_catalog_plist() {
-  local candidate
+get_catalog_url() {
+  local candidate url
   local -a candidates=(
     /System/Library/PrivateFrameworks/Seeding.framework/Resources/SeedCatalogs.plist
     /System/Library/PrivateFrameworks/Seeding.framework/Versions/Current/Resources/SeedCatalogs.plist
     /System/Library/PrivateFrameworks/Seeding.framework/Versions/A/Resources/SeedCatalogs.plist
   )
   for candidate in "${candidates[@]}"; do
-    if seed_catalog_readable "$candidate"; then
-      print -r -- "$candidate"
+    if seed_catalog_readable "$candidate" && url="$(read_catalog_data seed "$candidate")" && [[ -n "$url" ]]; then
+      print -r -- "$url"
       return 0
     fi
   done
   print -u2 -- 'Could not locate a readable SeedCatalogs.plist.'
   return 1
-}
-
-get_catalog_url() {
-  local seed_path
-  if ! seed_path="$(locate_seed_catalog_plist)"; then
-    return 1
-  fi
-  read_catalog_data seed "$seed_path"
 }
 
 get_macos_version() {
@@ -259,13 +604,134 @@ is_valid_product_version() {
   done
 }
 
-select_catalog_product() {
-  local catalog_path="$1"
-  local host_version="${2:-}"
-  if [[ -z "$host_version" ]]; then
-    host_version="$(get_macos_version)" || return 1
+# Compare the native seed with a known merged production catalog. The latter
+# includes current device support even when older native catalogs omit it.
+get_public_catalog_url() {
+  print -r -- 'https://swscan.apple.com/content/catalogs/others/index-27-26-15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog'
+}
+
+fetch_apple_file() {
+  local url="$1" out="$2" limit="${3:-33554432}" timeout=90
+  local -a display=(-sS)
+  case "$url" in
+    https://(swscan|swdist|swcdn|updates.cdn).apple.com/*) ;;
+    *) print -u2 -- 'Refusing an untrusted download URL.'; return 1 ;;
+  esac
+  if (( $# == 3 )); then
+    timeout=1800
+    display=(--show-error --progress-bar)
   fi
-  read_catalog_data select "$catalog_path" "$host_version"
+  # Reject redirects rather than trusting a different origin. Disable .curlrc
+  # and glob expansion so a catalog value cannot add transfers or write paths.
+  curl -q -f --globoff --proto '=https' --location --max-redirs 0 \
+    --retry 2 --retry-delay 1 --connect-timeout 12 --max-time "$timeout" \
+    --max-filesize "$limit" "${display[@]}" -o "$out" "$url"
+}
+
+select_catalog_product() (
+  umask 077
+  local dir="$1" host="$2" arch="$3" rows row index dist result metadata
+  shift 3
+  local -a fields
+  local j
+  rows="$(read_catalog_data candidates "$dir" "$@")" || return 1
+  for row in "${(@f)rows}"; do
+    fields=("${(@ps:\t:)row}")
+    index=$fields[1]
+    dist=$fields[3]
+    if ! fetch_apple_file "$dist" "$dir/$index.dist"; then
+      print -u2 -- "Warning: could not fetch the distribution for $fields[2]."
+      continue
+    fi
+    # An inactive AppleKIS entry may be unavailable. Resolution requires
+    # metadata for every active component and never borrows from another ID.
+    for (( j=4; j<=${#fields}; ++j )); do
+      metadata="$dir/$index.$((j-4)).pkm"
+      [[ "$fields[$j]" != - ]] || continue
+      if ! fetch_apple_file "$fields[$j]" "$metadata"; then
+        /bin/rm -f "$metadata" || return 1
+      fi
+    done
+    if result="$(read_catalog_data resolve "$dir" "$index" "$host" "$arch" 2>&1)"; then
+      print -r -- "$result"
+      return 0
+    fi
+    print -u2 -- "Warning: skipping product $fields[2]. $result"
+  done
+  print -u2 -- 'No complete, compatible MobileDevice/CoreTypes product could be verified.'
+  return 1
+)
+
+installed_root() { print -r -- /; }
+install_lock_path() { print -r -- /private/tmp/.fetch-ios-pkgs.install.lock; }
+
+receipt_database() { /usr/sbin/pkgutil "$@"; }
+
+snapshot_receipts() {
+  local folder="$1" ids
+  local pattern='^com[.]apple[.]pkg[.](CoreTypes|AppleKIS|MobileDeviceOnDemand|MobileDeviceSU2?)([.].*)?$'
+  /bin/mkdir "$folder" || return 1
+  ids="$(receipt_database --pkgs)" || return 1
+  [[ -n "$ids" ]] || return 1
+  # Use the same expression for both snapshots without requiring zsh/regex.
+  /usr/bin/awk -v pattern="$pattern" '$0 ~ pattern' <<< "$ids" > "$folder.ids" || return 1
+  [[ -s "$folder.ids" ]] || return 0
+  receipt_database --regexp --pkg-info-plist "$pattern" > "$folder.xml" || return 1
+  read_catalog_data receipts "$folder"
+}
+
+check_installed() {
+  local dir="$1" target
+  target="$(installed_root)" || return 1
+  if ! snapshot_receipts "$dir/$2"; then
+    print -u2 -- 'Could not read installed receipts. Installation blocked.'
+    return 1
+  fi
+  read_catalog_data compare "$dir/selection.json" "$dir/$2" "$target"
+}
+
+package_signature() { LC_ALL=C /usr/sbin/pkgutil --check-signature "$1"; }
+
+package_digest() {
+  # Apple's Digest identifies the XAR table of contents, not the whole file.
+  local report
+  report="$(LC_ALL=C /usr/bin/xar -f "$1" --dump-toc-cksum)" || return 1
+  print -r -- "$report" | /usr/bin/awk '$1 == "Checksum:" {print tolower($2)}'
+}
+
+extract_package_info() {
+  # Only accept flat components. Extracting the XAR entries checks the
+  # archived data against the signed table without running package scripts.
+  local entry listing
+  listing="$(/usr/bin/xar -tf "$1")" || return 1
+  local -a files=("${(@f)listing}")
+  [[ "${files[(Ie)Payload]}" != 0 && "${files[(Ie)PackageInfo]}" != 0 ]] || return 1
+  for entry in "${files[@]}"; do
+    [[ "$entry" == (PackageInfo|Payload|Bom|Scripts) ]] || return 1
+  done
+  /usr/bin/xar -xf "$1" -C "$2" || return 1
+  [[ -f "$2/PackageInfo" && ! -L "$2/PackageInfo" && -s "$2/Payload" ]] || return 1
+  /bin/rm -f "$2/Payload" "$2/Bom" "$2/Scripts"
+}
+
+verify_package() {
+  local file="$1" size="$2" expected="$3" folder="$4" actual digest signature
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  actual="$(/usr/bin/stat -f '%z' "$file")" || return 1
+  [[ "$actual" == "$size" ]] || { print -u2 -- 'Package size mismatch.'; return 1; }
+  digest="$(package_digest "$file")" || return 1
+  [[ "$digest" == "$expected" ]] || { print -u2 -- 'Catalog digest mismatch.'; return 1; }
+  signature="$(package_signature "$file")" || return 1
+  if ! print -r -- "$signature" | /usr/bin/awk '
+    /^[[:space:]]*Status: signed Apple Software[[:space:]]*$/ { trusted++ }
+    /^[[:space:]]*1\. Software Update[[:space:]]*$/ { leaf++ }
+    /^[[:space:]]*2\. Apple Software Update Certification Authority[[:space:]]*$/ { intermediate++ }
+    /^[[:space:]]*3\. Apple Root CA[[:space:]]*$/ { root++ }
+    END {exit !(trusted == 1 && leaf == 1 && intermediate == 1 && root == 1)}'; then
+    print -u2 -- 'Unrecognised Apple Software Update signature.'
+    return 1
+  fi
+  /bin/mkdir "$folder" && extract_package_info "$file" "$folder"
 }
 
 install_pkg() {
@@ -547,13 +1013,13 @@ fetch_ios_pkgs_main() (
     esac
   done
 
-  local macos_version hardware_architecture catalog_url selection work_dir download_dir='' mobile_name=''
-  local apple_kis_url=''
-  local target_dir="$HOME/Downloads"
-  local -a selected INSTALLER_CMD LAUNCHCTL_CMD
-
-  if ! macos_version="$(get_macos_version)" ||
-     ! is_valid_product_version "$macos_version"; then
+  local PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  umask 077
+  local macos_version hardware_architecture catalog_url public_url selection work_dir
+  local target_dir="$HOME/Downloads" download_dir='' publish_dir='' lock_dir='' install_lock='' pending_lock
+  local -a selected catalogs INSTALLER_CMD LAUNCHCTL_CMD names urls sizes digests roles
+  local pkg_name pkg_url size digest index mobile_name apple_kis_url=''
+  if ! macos_version="$(get_macos_version)" || ! is_valid_product_version "$macos_version"; then
     print -u2 -- "Failed to determine a valid macOS product version."
     return 1
   fi
@@ -564,81 +1030,104 @@ fetch_ios_pkgs_main() (
   fi
   printf 'macOS version: %s\nHardware architecture: %s\n\n' "$macos_version" "$hardware_architecture"
 
-  echo 'Getting DeveloperSeed catalog URL...'
-  if ! catalog_url="$(get_catalog_url)" || [[ -z "$catalog_url" ]]; then
-    print -u2 -- 'Failed to find a valid DeveloperSeed catalog URL.'
-    return 1
+  work_dir="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/fetch-ios-pkgs.XXXXXXXX")" || return 1
+  trap '[[ -z "$publish_dir" ]] || /bin/rm -rf "$publish_dir"
+        [[ -z "$lock_dir" ]] || /bin/rmdir "$lock_dir" 2>/dev/null || true
+        [[ -z "$install_lock" ]] || /bin/rmdir "$install_lock" 2>/dev/null || true
+        /bin/rm -rf "$work_dir"' EXIT
+  echo 'Checking Apple software catalogs...'
+  if catalog_url="$(get_catalog_url)" && [[ -n "$catalog_url" ]]; then
+    print -r -- "DeveloperSeed: $catalog_url"
+    if fetch_apple_file "$catalog_url" "$work_dir/seed.plist"; then
+      catalogs+=("$work_dir/seed.plist")
+    else
+      print -u2 -- 'Warning: native catalog unavailable.'
+    fi
+  else
+    print -u2 -- 'Warning: no usable native DeveloperSeed URL.'
   fi
-  printf 'Catalog URL:\n%s\n\n' "$catalog_url"
-
-  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/fetch-ios-pkgs.XXXXXX")" || return 1
-  trap 'rm -f "$work_dir/catalog.plist"
-        rmdir "$work_dir" 2>/dev/null || true
-        if [[ -n "$download_dir" ]]; then
-          rm -f "$download_dir/CoreTypes.pkg" "$download_dir/$mobile_name" "$download_dir/AppleKIS.pkg"
-          rmdir "$download_dir" 2>/dev/null || true
-        fi' EXIT
-
-  echo 'Fetching catalog...'
-  if ! curl -fsSL --proto '=http,https' --proto-redir '=http,https' \
-      "$catalog_url" -o "$work_dir/catalog.plist"; then
-    print -u2 -- 'Catalog download failed.'
-    return 1
+  public_url="$(get_public_catalog_url)" || return 1
+  print -r -- "Production: $public_url"
+  if fetch_apple_file "$public_url" "$work_dir/public.plist"; then
+    catalogs+=("$work_dir/public.plist")
+  else
+    print -u2 -- 'Warning: production catalog unavailable.'
   fi
+  (( ${#catalogs} )) || { print -u2 -- 'No Apple catalogs available.'; return 1; }
 
-  echo 'Selecting newest complete MobileDevice/CoreTypes product...'
-  selection="$(select_catalog_product "$work_dir/catalog.plist" "$macos_version")" || return 1
+  selection="$(select_catalog_product "$work_dir" "$macos_version" "$hardware_architecture" "${catalogs[@]}")" || return 1
   selected=("${(@f)selection}")
-  if (( ${#selected} != 5 && ${#selected} != 6 )); then
-    print -u2 -- 'Invalid package selection result.'
-    return 1
-  fi
+  (( ${#selected} == 5 || ${#selected} == 6 )) || return 1
   mobile_name="$selected[5]"
-  if (( ${#selected} == 6 )); then
-    apple_kis_url="$selected[6]"
-  fi
+  apple_kis_url="${selected[6]:-}"
   printf '\nSelected product: %s\nPostDate: %s\n' "$selected[1]" "$selected[2]"
   printf 'CoreTypes URL:\n%s\nMobileDevice URL:\n%s\n' "$selected[3]" "$selected[4]"
-  if [[ -n "$apple_kis_url" ]]; then
-    printf 'AppleKIS URL:\n%s\n' "$apple_kis_url"
-  fi
-  echo
+  [[ -z "$apple_kis_url" ]] || printf 'AppleKIS URL:\n%s\n' "$apple_kis_url"
 
+  if [[ "$mode" != download-only ]]; then
+    echo 'Comparing installed versions with Apple package metadata...'
+    check_installed "$work_dir" receipts || return 1
+  fi
   if [[ "$mode" == dry-run ]]; then
     echo 'Dry run complete. No packages downloaded or installed; no services restarted.'
     return 0
   fi
 
-  mkdir -p "$target_dir" || return 1
-  download_dir="$(mktemp -d "$target_dir/.fetch-ios-pkgs.XXXXXX")" || return 1
-  printf 'Downloading to: %s\n\n' "$target_dir"
-  local pkg_url pkg_name index
-  # Preserve the download order; stage every selected package before replacing completed downloads.
-  for index in 4 3 6; do
-    (( index == 6 && ${#selected} != 6 )) && continue
-    pkg_url="$selected[$index]"
-    if (( index == 4 )); then
-      pkg_name="$mobile_name"
-    elif (( index == 3 )); then
-      pkg_name=CoreTypes.pkg
-    else
-      pkg_name=AppleKIS.pkg
-    fi
-    printf 'Downloading URL:\n%s\n' "$pkg_url"
-    if ! curl -fL --show-error --progress-bar --proto '=http,https' --proto-redir '=http,https' \
-        -o "$download_dir/$pkg_name" "$pkg_url"; then
+  /bin/mkdir -p "$target_dir" || return 1
+  if ! /bin/mkdir "$target_dir/.fetch-ios-pkgs.lock" 2>/dev/null; then
+    print -u2 -- "Cannot acquire $target_dir/.fetch-ios-pkgs.lock. Check for another active download or installation."
+    return 1
+  fi
+  lock_dir="$target_dir/.fetch-ios-pkgs.lock"
+  download_dir="$work_dir/packages"
+  /bin/mkdir "$download_dir" || return 1
+  roles=(CoreTypes MobileDevice AppleKIS)
+  while IFS=$'\t' read -r pkg_name pkg_url size digest; do
+    names+=("$pkg_name")
+    urls+=("$pkg_url")
+    sizes+=("$size")
+    digests+=("$digest")
+  done < "$work_dir/downloads"
+  (( ${#names} == ${#selected} - 3 )) || return 1
+
+  # Download MobileDevice first. Keep the full set private until every file passes.
+  for index in 2 1 3; do
+    (( index <= ${#names} )) || continue
+    pkg_name="$names[$index]"
+    printf '\nDownloading URL:\n%s\n' "$urls[$index]"
+    if ! fetch_apple_file "$urls[$index]" "$download_dir/$pkg_name" "$sizes[$index]"; then
       print -u2 -- "Package download failed: $pkg_name. No packages were installed."
       return 1
     fi
-    echo
+    if ! verify_package "$download_dir/$pkg_name" "$sizes[$index]" "$digests[$index]" "$work_dir/$roles[$index]"; then
+      print -u2 -- "Package verification failed: $pkg_name. No packages were installed."
+      return 1
+    fi
   done
-  mv -f "$download_dir/CoreTypes.pkg" "$target_dir/CoreTypes.pkg" || return 1
-  mv -f "$download_dir/$mobile_name" "$target_dir/$mobile_name" || return 1
-  if [[ -n "$apple_kis_url" ]]; then
-    mv -f "$download_dir/AppleKIS.pkg" "$target_dir/AppleKIS.pkg" || return 1
+  read_catalog_data verify "$work_dir" || return 1
+  if [[ "$mode" == install ]]; then
+    # The target volume is shared by all users. Serialize the final comparison
+    # through installation and service recovery, including across home folders.
+    pending_lock="$(install_lock_path)" || return 1
+    if ! /bin/mkdir "$pending_lock" 2>/dev/null; then
+      print -u2 -- "Cannot acquire $pending_lock. Check for another installation."
+      return 1
+    fi
+    install_lock="$pending_lock"
+    check_installed "$work_dir" final-receipts > "$work_dir/final-check" || return 1
   fi
+  publish_dir="$(/usr/bin/mktemp -d "$target_dir/.fetch-ios-pkgs.XXXXXXXX")" || return 1
+  for pkg_name in "${names[@]}"; do
+    if [[ -d "$target_dir/$pkg_name" || -L "$target_dir/$pkg_name" ]]; then
+      print -u2 -- "Refusing to replace a directory or symbolic link: $target_dir/$pkg_name"
+      return 1
+    fi
+    /bin/cp "$download_dir/$pkg_name" "$publish_dir/$pkg_name" || return 1
+  done
+  for pkg_name in "${names[@]}"; do
+    /bin/mv -f "$publish_dir/$pkg_name" "$target_dir/$pkg_name" || return 1
+  done
   printf 'Files saved in: %s\n\n' "$target_dir"
-
   if [[ "$mode" == download-only ]]; then
     echo 'Download complete. No packages installed; no services restarted.'
     return 0
@@ -666,10 +1155,10 @@ fetch_ios_pkgs_main() (
   fi
   echo 'After installation, the script will attempt to restart usbmuxd to reload device support.'
   echo
-  install_pkg "$target_dir/CoreTypes.pkg" || return 1
-  install_pkg "$target_dir/$mobile_name" || return 1
+  install_pkg "$download_dir/CoreTypes.pkg" || return 1
+  install_pkg "$download_dir/$mobile_name" || return 1
   if [[ -n "$apple_kis_url" ]]; then
-    install_pkg "$target_dir/AppleKIS.pkg" || return 1
+    install_pkg "$download_dir/AppleKIS.pkg" || return 1
   fi
   echo 'Install completed successfully.'
   if (( EUID != 0 )); then

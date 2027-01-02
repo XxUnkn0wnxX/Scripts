@@ -10,6 +10,8 @@ Source: [ChatGPT — iOS 27 package update script](https://chatgpt.com/c/6ab38f6
 
 Implementation: [`shell/fetch-ios-pkgs.zsh`](../../../shell/fetch-ios-pkgs.zsh). Current usage: [`fetch-ios-pkgs.md`](../../../docs/shell/fetch-ios-pkgs.md). Task index: [`TODO.md`](../../../TODO.md).
 
+> **January 2027 follow-up** — The [package overhaul](../../agents/fetch-ios-pkgs/PLAN.md) adds production catalog discovery, distribution checks, package verification and downgrade protection. The decisions and test results below describe the September 2026 implementation.
+
 ## Implementation decisions
 
 The user confirmed that running the script without arguments must retain automatic download, installation, and a post-install service-restart attempt. Older macOS compatibility is a platform requirement, not a separate installation mode.
@@ -25,7 +27,7 @@ The user confirmed that running the script without arguments must retain automat
 - Explain administrator access before any password request: name the selected packages, installation into system locations on `/`, and the subsequent `usbmuxd` restart. Explain service privileges again before recovery. Add the short italic terminal notice: *Password is invisible as you type.* Keep both optional modes free of privilege requests.
 - Service recovery targets `usbmuxd` and must verify that the original processes disappeared and a replacement appeared. The later restart follow-up fixes unchanged-PID false success and strengthens the fallback sequence; it does not add automatic ejection or restart other Apple agents.
 
-The implementation is in the original shell script, with focused tests in `tests/fetch_ios_pkgs/test_fetch_ios_pkgs.py` and updated [usage documentation](../../../docs/shell/fetch-ios-pkgs.md). Receipt comparison, additional catalogs, and device-specific applicability remain separate follow-ups below.
+The original implementation used the same shell script, with focused tests in `tests/fetch_ios_pkgs/test_fetch_ios_pkgs.py` and updated [usage documentation](../../../docs/shell/fetch-ios-pkgs.md). At the time, receipt comparison, additional catalogs and device-specific applicability were left for separate follow-ups.
 
 ## Goal
 

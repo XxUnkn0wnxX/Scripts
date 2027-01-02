@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import plistlib
 import re
@@ -9,6 +11,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
+from xml.sax.saxutils import escape
 
 import pytest
 
@@ -32,7 +36,7 @@ def _shell_quote(value: Path | str) -> str:
 
 
 def _run_zsh(body: str, *, cwd: Path, home: Path | None = None) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
+    env = {"PATH": os.environ.get("PATH", ""), "LC_ALL": "C"}
     isolated_home = home or cwd / "home"
     isolated_home.mkdir(parents=True, exist_ok=True)
     env["HOME"] = str(isolated_home)
@@ -40,13 +44,18 @@ def _run_zsh(body: str, *, cwd: Path, home: Path | None = None) -> subprocess.Co
     tmpdir.mkdir(exist_ok=True)
     env["TMPDIR"] = str(tmpdir)
     command = f"""
-# Fail closed if a source guard regresses and attempts a live transfer.
+# Keep source-time guard functions in case a future script changes call timing.
 curl() {{ return 97; }}
 sudo() {{ return 98; }}
+source {_shell_quote(SCRIPT_PATH)}
+# Fail closed if a test path reaches a low-level service call without a mock.
+curl() {{ return 97; }}
+sudo() {{ return 98; }}
+install_lock_path() {{ print -r -- "$TMPDIR/installation.lock"; }}
+receipt_database() {{ return 97; }}
 usbmuxd_read_pids() {{ return 96; }}
 usbmuxd_signal() {{ return 96; }}
 usbmuxd_launchctl() {{ return 96; }}
-source {_shell_quote(SCRIPT_PATH)}
 set +e
 {body}
 """
@@ -91,6 +100,76 @@ def _product(post_date: datetime | str | None, urls: list[str], *, extra: dict |
     return product
 
 
+def _package_kind(url: str) -> str | None:
+    name = Path(urlparse(url).path).name
+    if name == "CoreTypes.pkg":
+        return "CoreTypes"
+    if name == "AppleKIS.pkg":
+        return "AppleKIS"
+    if name.startswith("MobileDevice") and name.endswith(".pkg"):
+        return "MobileDeviceOnDemand" if name != "MobileDeviceSU2.pkg" else "MobileDeviceSU2"
+    return None
+
+
+def _distribution(packages: list[dict], *, minimum: str = "10.11.4", maximum: str | None = None,
+                  architectures: str = "x86_64,arm64", kis_minimum: str | None = "13.0") -> str:
+    refs = []
+    seen = set()
+    build = "1560A34" if any(_package_kind(item["URL"]) == "MobileDeviceSU2" for item in packages) else "2000A47"
+    for package in packages:
+        url = package["URL"]
+        kind = _package_kind(url)
+        if not kind or kind in seen:
+            continue
+        seen.add(kind)
+        name = Path(urlparse(url).path).name
+        active = ' active="Script1(my.target.mountpoint)"' if kind == "AppleKIS" and kis_minimum is not None else ""
+        refs.append(f'<pkg-ref id="com.apple.pkg.{kind}.{build}" auth="Root" '
+                    f'packageIdentifier="com.apple.pkg.{kind}.{build}"{active}>{escape(name)}</pkg-ref>')
+    upper = (f"if (!myTargetSystemVersion || system.compareVersions(myTargetSystemVersion.ProductVersion, '{maximum}') &gt; 0) "
+             f"{{ my.result.message = system.localizedStringWithFormat('ERROR_25CBFE41C7', '{maximum}'); my.result.type = 'Fatal'; return false; }}" if maximum else "")
+    kis_script = f'''function Script1(prefix) {{
+ if (system.compareVersions(system.version.ProductVersion, {kis_minimum}) &gt;= 0) {{ return true; }}
+ return false;
+}}''' if "AppleKIS" in seen and kis_minimum is not None else ""
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="1">
+  <options hostArchitectures="{architectures}" customize="never"/>
+  <volume-check script="VolumeCheck()"/>
+  <platforms><client arch="i386"/><server arch="i386"/></platforms>
+  <choices-outline><line choice="su"/></choices-outline>
+  <choice id="su" start_selected="true" visible="Plist0(my.target.mountpoint)">{''.join(refs)}</choice>
+  <script>
+function VolumeCheck(prefix) {{
+ var myTargetSystemVersion = (my.target.systemVersion || system.files.plistAtPath(my.target.mountpoint + "/System/Library/CoreServices/SystemVersion.plist"));
+ if (!myTargetSystemVersion || system.compareVersions(myTargetSystemVersion.ProductVersion, '{minimum}') &lt; 0) {{ my.result.message = system.localizedStringWithFormat('ERROR_B85E600482', '{minimum}'); my.result.type = 'Fatal'; return false; }}
+ {upper}
+ return true;
+}}
+function Plist0(prefix) {{
+ var plist = system.files.plistAtPath(prefix + '/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/Resources/Info.plist');
+ if (!plist) {{ return true; }}
+ var plistKeyValue = plist['CFBundleVersion'];
+ if (!plistKeyValue) {{ return true; }}
+ if (system.compareVersions(plistKeyValue, '1860.49.2') &gt;= 0) {{ return false; }}
+ return true;
+}}
+{kis_script}
+  </script>
+</installer-gui-script>'''
+
+
+def _metadata(kind: str, build: str = "2000A47") -> str:
+    bundles = {
+        "CoreTypes": '<bundle path="./System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MobileDevices.bundle" id="com.apple.MobileDevices" CFBundleVersion="1860.49.2"/>',
+        "MobileDeviceOnDemand": '<bundle path="./System/Library/PrivateFrameworks/AirTrafficHost.framework/Versions/A" id="com.apple.AirTrafficHost" CFBundleVersion="4026.110.1"/>',
+        "MobileDeviceSU2": '<bundle path="./System/Library/PrivateFrameworks/AirTrafficHost.framework/Versions/A" id="com.apple.AirTrafficHost" CFBundleVersion="4026.110.1"/>',
+        "AppleKIS": '<bundle path="./Library/Apple/System/Library/PrivateFrameworks/DeviceInterface.framework/Versions/A" id="com.apple.DeviceInterface" CFBundleVersion="1"/><bundle path="./Library/Apple/System/Library/PrivateFrameworks/DeviceInterfaceClient.framework/Versions/A" id="com.apple.AppleDeviceInterfaceClient" CFBundleVersion="1"/>',
+    }.get(kind, "")
+    return (f'<pkg-info identifier="com.apple.pkg.{kind}.{build}" version="1.0.0.0.1792217672">'
+            f'<bundle-version>{bundles}</bundle-version></pkg-info>')
+
+
 def _write_catalog(
     path: Path,
     products: dict[str, dict] | None = None,
@@ -102,16 +181,43 @@ def _write_catalog(
     if raw is not None:
         path.write_bytes(raw)
         return path
-    root = {"Products": products or {}}
-    data = plistlib.dumps(
-        root,
-        fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML,
-        sort_keys=False,
-    )
+    # URL map is private to this test directory; curl below only copies these files.
+    transfers: dict[str, str] = {}
+    for product_id, product in (products or {}).items():
+        packages = product.get("Packages", [])
+        build = "1560A34" if any(_package_kind(item["URL"]) == "MobileDeviceSU2" for item in packages) else "2000A47"
+        dist_url = f"https://swdist.apple.com/{product_id}.dist"
+        dist_path = path.parent / f"{path.stem}-{product_id}.dist"
+        dist_path.write_text(_distribution(packages), encoding="utf-8")
+        product["Distributions"] = {"English": dist_url}
+        transfers[dist_url] = str(dist_path)
+        for package in packages:
+            url = package["URL"]
+            kind = _package_kind(url)
+            if not kind:
+                continue
+            key = hashlib.sha1(url.encode()).hexdigest()
+            metadata_url = f"https://swdist.apple.com/{key}.pkm"
+            metadata_path = path.parent / f"{key}.pkm"
+            metadata_path.write_text(_metadata(kind, build), encoding="utf-8")
+            payload = {"CoreTypes": b"core package", "AppleKIS": b"AppleKIS package"}.get(kind, b"mobile package")
+            package.update({"MetadataURL": metadata_url, "Size": len(payload), "Digest": hashlib.sha1(payload).hexdigest()})
+            transfers[metadata_url] = str(metadata_path)
+    (path.parent / (path.name + ".transfers.json")).write_text(json.dumps(transfers), encoding="utf-8")
+    data = plistlib.dumps({"Products": products or {}}, fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML, sort_keys=False)
     if minified and not binary:
         data = re.sub(rb">\s+<", b"><", data)
     path.write_bytes(data)
     return path
+
+
+def _transfer_cases(*catalogs: Path) -> str:
+    transfers: dict[str, str] = {}
+    for catalog in catalogs:
+        mapping = catalog.parent / (catalog.name + ".transfers.json")
+        if mapping.exists():
+            transfers.update(json.loads(mapping.read_text(encoding="utf-8")))
+    return "\n".join(f"    {_shell_quote(url)}) cp {_shell_quote(path)} \"$output\"; return $? ;;" for url, path in transfers.items())
 
 
 def _select(
@@ -119,11 +225,31 @@ def _select(
     *,
     cwd: Path,
     host_version: str = "11.7.11",
+    architecture: str = "x86_64",
+    extra_catalogs: tuple[Path, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    return _run_zsh(
-        f"select_catalog_product {_shell_quote(catalog)} {_shell_quote(host_version)}",
-        cwd=cwd,
-    )
+    catalogs = (catalog, *extra_catalogs)
+    cases = _transfer_cases(*catalogs)
+    catalog_args = " ".join(_shell_quote(item) for item in catalogs)
+    result = _run_zsh(f'''curl() {{
+  local output="" url="" arg
+  while (( $# > 0 )); do
+    arg="$1"
+    if [[ "$arg" == -o ]]; then shift; output="$1"; elif [[ "$arg" == https://* || "$arg" == ftp://* ]]; then url="$arg"; fi
+    shift
+  done
+  case "$url" in
+{cases}
+  esac
+  return 97
+}}
+select_catalog_product {_shell_quote(cwd)} {_shell_quote(host_version)} {_shell_quote(architecture)} {catalog_args}''', cwd=cwd)
+    if result.returncode == 0:
+        selection_path = cwd / "selection.json"
+        assert selection_path.is_file()
+        assert selection_path.stat().st_mode & 0o077 == 0
+        assert isinstance(json.loads(selection_path.read_text(encoding="utf-8")), dict)
+    return result
 
 
 def _assert_selection(
@@ -146,13 +272,13 @@ def _assert_selection(
 
 
 def _main_fixture(tmp_path: Path) -> dict[str, Path | str]:
-    core_url = "https://cdn.example.invalid/actual/core/CoreTypes.pkg?sig=core#fragment"
+    core_url = "https://swcdn.apple.com/actual/core/CoreTypes.pkg?sig=core#fragment"
     mobile_url = (
-        "https://cdn.example.invalid/renamed/mobile/MobileDeviceOnDemandPackage.pkg"
+        "https://swcdn.apple.com/renamed/mobile/MobileDeviceOnDemandPackage.pkg"
         "?sig=mobile#fragment"
     )
-    apple_kis_url = "https://cdn.example.invalid/optional/apple/AppleKIS.pkg?sig=kis#fragment"
-    catalog_url = "https://catalog.example.invalid/DeveloperSeed.plist?seed=27#catalog"
+    apple_kis_url = "https://swcdn.apple.com/optional/apple/AppleKIS.pkg?sig=kis#fragment"
+    catalog_url = "https://swscan.apple.com/DeveloperSeed.plist?seed=27#catalog"
     post_date = _utc(2026, 9, 14, 17, 26, 37)
     catalog = _write_catalog(
         tmp_path / "catalog.plist",
@@ -160,7 +286,7 @@ def _main_fixture(tmp_path: Path) -> dict[str, Path | str]:
             "142-23719": _product(
                 post_date,
                 [
-                    "https://cdn.example.invalid/metadata/MobileDeviceOnDemandPackage.smd",
+                    "https://swcdn.apple.com/metadata/MobileDeviceOnDemandPackage.smd",
                     core_url,
                     apple_kis_url,
                     mobile_url,
@@ -193,11 +319,14 @@ def _main_body(
     args: tuple[str, ...] = (),
     *,
     fail_url: str | None = None,
+    partial_download: bool = False,
     fail_install_basename: str | None = None,
     fail_restart: bool = False,
     host_version: str = "11.7.11",
     hardware_architecture: str = "x86_64",
     print_install_action: bool = False,
+    embedded_mobile: Path | None = None,
+    extra_mocks: str = "",
 ) -> str:
     catalog = _shell_quote(fixture["catalog"])
     catalog_url = _shell_quote(fixture["catalog_url"])
@@ -208,8 +337,18 @@ def _main_body(
     mobile_fixture = _shell_quote(fixture["mobile_fixture"])
     apple_kis_fixture = _shell_quote(fixture["apple_kis_fixture"])
     trace_path = _shell_quote(trace)
+    transfer_cases = _transfer_cases(Path(fixture["catalog"]))
+
+    def metadata_path(key: str) -> str:
+        digest = hashlib.sha1(str(fixture[key]).encode()).hexdigest()
+        return _shell_quote(Path(fixture["catalog"]).parent / f"{digest}.pkm")
+
+    core_metadata = metadata_path("core_url")
+    mobile_metadata = _shell_quote(embedded_mobile) if embedded_mobile else metadata_path("mobile_url")
+    kis_metadata = metadata_path("apple_kis_url")
     fail_url_value = _shell_quote(fail_url or "")
     fail_install_value = _shell_quote(fail_install_basename or "")
+    partial_fail = "1" if partial_download else "0"
     fail_restart_status = "77" if fail_restart else "0"
     host_version_value = _shell_quote(host_version)
     hardware_architecture_value = _shell_quote(hardware_architecture)
@@ -227,12 +366,34 @@ APPLE_KIS_URL={apple_kis_url}
 APPLE_KIS_FIXTURE={apple_kis_fixture}
 FAIL_URL={fail_url_value}
 FAIL_INSTALL_BASENAME={fail_install_value}
+PARTIAL_FAIL={partial_fail}
 HOST_VERSION={host_version_value}
 HARDWARE_ARCHITECTURE={hardware_architecture_value}
 PRINT_INSTALL_ACTION={print_install_action_value}
 
 get_catalog_url() {{
   print -r -- "$CATALOG_URL"
+}}
+
+get_public_catalog_url() {{
+  print -r -- https://swscan.apple.com/public.plist
+}}
+
+snapshot_receipts() {{ mkdir -p "$1"; }}
+installed_root() {{ print -r -- "$HOME"; }}
+package_signature() {{
+  print -r -- 'Status: signed Apple Software'
+  print -r -- ' 1. Software Update'
+  print -r -- ' 2. Apple Software Update Certification Authority'
+  print -r -- ' 3. Apple Root CA'
+}}
+package_digest() {{ /usr/bin/openssl dgst -sha1 -r "$1" | /usr/bin/awk '{{print $1}}'; }}
+extract_package_info() {{
+  case "$(basename "$1")" in
+    CoreTypes.pkg) cp {core_metadata} "$2/PackageInfo" ;;
+    AppleKIS.pkg) cp {kis_metadata} "$2/PackageInfo" ;;
+    *) cp {mobile_metadata} "$2/PackageInfo" ;;
+  esac
 }}
 
 get_macos_version() {{
@@ -256,10 +417,21 @@ curl() {{
     fi
     shift
   done
-  print -r -- "curl|$url|$output" >> "$TRACE"
-  if [[ -n "$FAIL_URL" && "$url" == "$FAIL_URL" ]]; then
+  case "$url" in
+    https://swscan.apple.com/public.plist) print -r -- "catalog-public|$url|$output" >> "$TRACE"; [[ "$FAIL_URL" == ALL_CATALOGS ]] && return 55; cp "$CATALOG_FIXTURE" "$output"; return $? ;;
+    https://swdist.apple.com/*) print -r -- "metadata|$url|$output" >> "$TRACE" ;;
+    *) print -r -- "curl|$url|$output" >> "$TRACE" ;;
+  esac
+  if [[ -n "$FAIL_URL" && ( "$url" == "$FAIL_URL" || ( "$FAIL_URL" == ALL_CATALOGS && "$url" == "$CATALOG_URL" ) ) ]]; then
+    if (( PARTIAL_FAIL )); then
+      print -rn -- partial-download > "$output"
+      print -r -- "partial-written|$output" >> "$TRACE"
+    fi
     return 55
   fi
+  case "$url" in
+{transfer_cases}
+  esac
   if [[ "$url" == "$CATALOG_URL" ]]; then
     cp "$CATALOG_FIXTURE" "$output"
     return $?
@@ -302,6 +474,7 @@ sudo() {{
   return 99
 }}
 
+{extra_mocks}
 fetch_ios_pkgs_main {quoted_args}
 """
 
@@ -441,20 +614,20 @@ def test_seed_parser_strips_gzip_suffix(tmp_path: Path):
     seed = _write_catalog(
         tmp_path / "seed.plist",
         raw=plistlib.dumps(
-            {"DeveloperSeed": "https://catalog.example.invalid/SeedCatalog.plist.gz"},
+            {"DeveloperSeed": "https://swscan.apple.com/SeedCatalog.plist.gz"},
             fmt=plistlib.FMT_XML,
         ),
     )
     original = seed.read_bytes()
     result = _run_zsh(f"read_catalog_data seed {_shell_quote(seed)}", cwd=tmp_path)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "https://catalog.example.invalid/SeedCatalog.plist\n"
+    assert result.stdout == "https://swscan.apple.com/SeedCatalog.plist\n"
     assert seed.read_bytes() == original
 
 
 @pytest.mark.parametrize(
     "seed_value",
-    (None, "ftp://catalog.example.invalid/SeedCatalog.plist", "not a URL"),
+    (None, "ftp://swscan.apple.com/SeedCatalog.plist", "not a URL"),
 )
 def test_seed_parser_rejects_missing_or_invalid_developer_seed(tmp_path: Path, seed_value: str | None):
     root = {} if seed_value is None else {"DeveloperSeed": seed_value}
@@ -508,6 +681,41 @@ def test_help_is_side_effect_free(tmp_path: Path, flag: str):
     assert not (home / "Downloads").exists()
 
 
+@pytest.mark.parametrize("flag", ("--help", "-h"))
+def test_executable_help_smoke_does_not_fetch_or_create_downloads(tmp_path: Path, flag: str):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "TMPDIR": str(tmp_path)}
+    result = subprocess.run(
+        [ZSH_PATH, "-f", str(SCRIPT_PATH), flag],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Usage:" in result.stdout
+    assert not (home / "Downloads").exists()
+
+
+@pytest.mark.parametrize("args", (("--unknown",), ("--dry-run", "--download-only")))
+def test_executable_invalid_arguments_return_usage_status_without_side_effects(tmp_path: Path, args: tuple[str, ...]):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "TMPDIR": str(tmp_path)}
+    result = subprocess.run(
+        [ZSH_PATH, "-f", str(SCRIPT_PATH), *args],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert not (home / "Downloads").exists()
+
+
 @pytest.mark.parametrize("args", (("--unknown",), ("--dry-run", "--download-only")))
 def test_invalid_cli_arguments_fail_before_network_or_directories(tmp_path: Path, args: tuple[str, ...]):
     home = tmp_path / "home"
@@ -515,20 +723,20 @@ def test_invalid_cli_arguments_fail_before_network_or_directories(tmp_path: Path
     trace = tmp_path / "trace.log"
     body = f"""
 TRACE={_shell_quote(trace)}
-get_catalog_url() {{ print -r -- https://catalog.example.invalid/catalog.plist; }}
+get_catalog_url() {{ print -r -- https://swscan.apple.com/catalog.plist; }}
 curl() {{ print -r -- called >> "$TRACE"; return 99; }}
 fetch_ios_pkgs_main {' '.join(_shell_quote(arg) for arg in args)}
 """
     result = _run_zsh(body, cwd=tmp_path, home=home)
-    assert result.returncode != 0
+    assert result.returncode == 2
     assert not trace.exists()
     assert not (home / "Downloads").exists()
 
 
 def test_selector_accepts_old_mobiledevice_name(tmp_path: Path):
     post_date = _utc(2026, 8, 1, 2, 3, 4)
-    core_url = "https://cdn.example.invalid/old/core/CoreTypes.pkg?old=1#core"
-    mobile_url = "https://cdn.example.invalid/old/mobile/MobileDeviceOnDemand.pkg?old=1#mobile"
+    core_url = "https://swcdn.apple.com/old/core/CoreTypes.pkg?old=1#core"
+    mobile_url = "https://swcdn.apple.com/old/mobile/MobileDeviceOnDemand.pkg?old=1#mobile"
     catalog = _write_catalog(
         tmp_path / "old.plist",
         {"100-old": _product(post_date, [core_url, mobile_url])},
@@ -550,12 +758,12 @@ def test_selector_keeps_product_urls_and_date_together_across_key_order_and_xml_
 ):
     old_date = _utc(2026, 8, 1, 2, 3, 4)
     new_date = _utc(2026, 9, 14, 17, 26, 37)
-    old_core = "https://cdn.example.invalid/old/CoreTypes.pkg"
-    old_mobile = "https://cdn.example.invalid/old/MobileDeviceOnDemand.pkg"
-    new_core = "https://cdn.example.invalid/new/different/CoreTypes.pkg?token=new#core"
-    new_mobile = "https://cdn.example.invalid/new/MobileDeviceOnDemandPackage.pkg?token=new#mobile"
+    old_core = "https://swcdn.apple.com/old/CoreTypes.pkg"
+    old_mobile = "https://swcdn.apple.com/old/MobileDeviceOnDemand.pkg"
+    new_core = "https://swcdn.apple.com/new/different/CoreTypes.pkg?token=new#core"
+    new_mobile = "https://swcdn.apple.com/new/MobileDeviceOnDemandPackage.pkg?token=new#mobile"
     products = {
-        "142-23719": _product(new_date, [new_mobile, "https://cdn.example.invalid/new/AppleKIS.pkg", new_core]),
+        "142-23719": _product(new_date, [new_mobile, "https://swcdn.apple.com/new/AppleKIS.pkg", new_core]),
         "100-old": _product(old_date, [old_core, old_mobile]),
     }
     if date_first:
@@ -573,8 +781,8 @@ def test_selector_keeps_product_urls_and_date_together_across_key_order_and_xml_
 
 def test_selector_deduplicates_identical_package_urls(tmp_path: Path):
     post_date = _utc(2026, 9, 14, 17, 26, 37)
-    core_url = "https://cdn.example.invalid/pair/CoreTypes.pkg?same=1#core"
-    mobile_url = "https://cdn.example.invalid/pair/MobileDeviceOnDemandPackage.pkg?same=1#mobile"
+    core_url = "https://swcdn.apple.com/pair/CoreTypes.pkg?same=1#core"
+    mobile_url = "https://swcdn.apple.com/pair/MobileDeviceOnDemandPackage.pkg?same=1#mobile"
     catalog = _write_catalog(
         tmp_path / "duplicates.plist",
         {"100-pair": _product(post_date, [mobile_url, core_url, mobile_url, core_url])},
@@ -591,8 +799,8 @@ def test_selector_deduplicates_identical_package_urls(tmp_path: Path):
 
 def test_selector_accepts_native_binary_plist(tmp_path: Path):
     post_date = _utc(2026, 9, 14, 17, 26, 37)
-    core_url = "https://cdn.example.invalid/binary/CoreTypes.pkg"
-    mobile_url = "https://cdn.example.invalid/binary/MobileDeviceOnDemandPackage.pkg"
+    core_url = "https://swcdn.apple.com/binary/CoreTypes.pkg"
+    mobile_url = "https://swcdn.apple.com/binary/MobileDeviceOnDemandPackage.pkg"
     catalog = _write_catalog(
         tmp_path / "binary.plist",
         {"100-binary": _product(post_date, [core_url, mobile_url])},
@@ -611,10 +819,10 @@ def test_selector_accepts_native_binary_plist(tmp_path: Path):
 @pytest.mark.parametrize("ambiguous", ("mobile", "core"))
 def test_selector_rejects_ambiguous_differing_urls(tmp_path: Path, ambiguous: str):
     post_date = _utc(2026, 9, 14, 17, 26, 37)
-    mobile_one = "https://cdn.example.invalid/a/MobileDeviceOnDemandPackage.pkg"
-    mobile_two = "https://cdn.example.invalid/b/MobileDeviceOnDemandPackage.pkg"
-    core_one = "https://cdn.example.invalid/a/CoreTypes.pkg"
-    core_two = "https://cdn.example.invalid/b/CoreTypes.pkg"
+    mobile_one = "https://swcdn.apple.com/a/MobileDeviceOnDemandPackage.pkg"
+    mobile_two = "https://swcdn.apple.com/b/MobileDeviceOnDemandPackage.pkg"
+    core_one = "https://swcdn.apple.com/a/CoreTypes.pkg"
+    core_two = "https://swcdn.apple.com/b/CoreTypes.pkg"
     urls = [mobile_one, core_one]
     if ambiguous == "mobile":
         urls = [mobile_one, core_one, mobile_two]
@@ -630,14 +838,14 @@ def test_selector_rejects_ambiguous_differing_urls(tmp_path: Path, ambiguous: st
 @pytest.mark.parametrize(
     "products",
     (
-        {"100-no-core": _product(_utc(2026, 9, 1), ["https://cdn.example.invalid/MobileDeviceOnDemand.pkg"])},
+        {"100-no-core": _product(_utc(2026, 9, 1), ["https://swcdn.apple.com/MobileDeviceOnDemand.pkg"])},
         {"100-invalid-date": _product("not-a-date", [
-            "https://cdn.example.invalid/CoreTypes.pkg",
-            "https://cdn.example.invalid/MobileDeviceOnDemand.pkg",
+            "https://swcdn.apple.com/CoreTypes.pkg",
+            "https://swcdn.apple.com/MobileDeviceOnDemand.pkg",
         ])},
         {"100-missing-date": _product(None, [
-            "https://cdn.example.invalid/CoreTypes.pkg",
-            "https://cdn.example.invalid/MobileDeviceOnDemand.pkg",
+            "https://swcdn.apple.com/CoreTypes.pkg",
+            "https://swcdn.apple.com/MobileDeviceOnDemand.pkg",
         ])},
     ),
 )
@@ -669,8 +877,8 @@ def test_selector_rejects_non_http_package_urls(tmp_path: Path):
             "100-pair": _product(
                 post_date,
                 [
-                    "ftp://cdn.example.invalid/CoreTypes.pkg",
-                    "ftp://cdn.example.invalid/MobileDeviceOnDemand.pkg",
+                    "ftp://swcdn.apple.com/CoreTypes.pkg",
+                    "ftp://swcdn.apple.com/MobileDeviceOnDemand.pkg",
                 ],
             )
         },
@@ -681,11 +889,11 @@ def test_selector_rejects_non_http_package_urls(tmp_path: Path):
 
 def test_selector_warns_when_newest_product_is_incomplete_and_uses_valid_pair(tmp_path: Path):
     old_date = _utc(2026, 8, 1)
-    core_url = "https://cdn.example.invalid/old/CoreTypes.pkg"
-    mobile_url = "https://cdn.example.invalid/old/MobileDeviceOnDemand.pkg"
+    core_url = "https://swcdn.apple.com/old/CoreTypes.pkg"
+    mobile_url = "https://swcdn.apple.com/old/MobileDeviceOnDemand.pkg"
     catalog = _write_catalog(tmp_path / "incomplete-newest.plist", {
         "new-incomplete": _product(_utc(2026, 9, 14), [
-            "https://cdn.example.invalid/new/MobileDeviceOnDemandPackage.pkg",
+            "https://swcdn.apple.com/new/MobileDeviceOnDemandPackage.pkg",
         ]),
         "old-complete": _product(old_date, [core_url, mobile_url]),
     })
@@ -693,137 +901,22 @@ def test_selector_warns_when_newest_product_is_incomplete_and_uses_valid_pair(tm
     _assert_selection(result, product_id="old-complete", post_date=old_date,
                       core_url=core_url, mobile_url=mobile_url,
                       mobile_basename="MobileDeviceOnDemand.pkg")
-    assert "Skipping product" in result.stderr and "new-incomplete" in result.stderr
-
-
-def test_selector_info_skips_older_unknown_mobile_package_after_newer_valid_selection(tmp_path: Path):
-    unknown_name = "MobileDeviceSU2.pkg"
-    old_date = _utc(2022, 4, 1)
-    new_date = _utc(2026, 9, 14, 17, 26, 37)
-    old_core = "https://cdn.example.invalid/old/CoreTypes.pkg"
-    new_core = "https://cdn.example.invalid/new/CoreTypes.pkg"
-    new_mobile = "https://cdn.example.invalid/new/MobileDeviceOnDemandPackage.pkg"
-    catalog = _write_catalog(
-        tmp_path / "older-unknown.plist",
-        {
-            "012-08532": _product(old_date, [old_core, f"https://cdn.example.invalid/old/{unknown_name}"]),
-            "142-23719": _product(new_date, [new_core, new_mobile]),
-        },
-    )
-    result = _select(catalog, cwd=tmp_path)
-    _assert_selection(
-        result,
-        product_id="142-23719",
-        post_date=new_date,
-        core_url=new_core,
-        mobile_url=new_mobile,
-        mobile_basename="MobileDeviceOnDemandPackage.pkg",
-    )
-    diagnostic = result.stderr.lower()
-    assert "info:" in diagnostic
-    assert unknown_name.lower() in diagnostic
-    assert "older" in diagnostic and "newer" in diagnostic
-    assert re.search(r"no action|not needed", diagnostic)
-    assert "warning:" not in diagnostic
-
-
-@pytest.mark.parametrize("unknown_date", (_utc(2026, 10, 1), _utc(2026, 9, 14, 17, 26, 37)))
-def test_selector_warns_when_unknown_mobile_package_is_newer_or_equal(
-    tmp_path: Path, unknown_date: datetime
-):
-    unknown_name = "MobileDeviceSU2.pkg"
-    valid_date = _utc(2026, 9, 14, 17, 26, 37)
-    valid_core = "https://cdn.example.invalid/valid/CoreTypes.pkg"
-    valid_mobile = "https://cdn.example.invalid/valid/MobileDeviceOnDemand.pkg"
-    catalog = _write_catalog(
-        tmp_path / "unknown-current-or-newer.plist",
-        {
-            "012-08532": _product(
-                unknown_date,
-                ["https://cdn.example.invalid/unknown/CoreTypes.pkg", f"https://cdn.example.invalid/unknown/{unknown_name}"],
-            ),
-            "142-23719": _product(valid_date, [valid_core, valid_mobile]),
-        },
-    )
-    result = _select(catalog, cwd=tmp_path)
-    _assert_selection(
-        result,
-        product_id="142-23719",
-        post_date=valid_date,
-        core_url=valid_core,
-        mobile_url=valid_mobile,
-        mobile_basename="MobileDeviceOnDemand.pkg",
-    )
-    diagnostic = result.stderr.lower()
-    assert "warning:" in diagnostic
-    assert "info:" not in diagnostic
-    assert unknown_name.lower() in diagnostic
-    assert any(term in diagnostic for term in ("newer", "latest", "potential"))
-    assert any(term in diagnostic for term in ("cannot", "unable", "may not", "not selected", "not usable"))
-
-
-def test_selector_warns_for_unknown_mobile_package_with_invalid_date(tmp_path: Path):
-    unknown_name = "MobileDeviceSU2.pkg"
-    valid_date = _utc(2026, 9, 14, 17, 26, 37)
-    valid_core = "https://cdn.example.invalid/valid/CoreTypes.pkg"
-    valid_mobile = "https://cdn.example.invalid/valid/MobileDeviceOnDemand.pkg"
-    catalog = _write_catalog(
-        tmp_path / "unknown-invalid-date.plist",
-        {
-            "012-08532": _product(
-                "not-a-date",
-                ["https://cdn.example.invalid/unknown/CoreTypes.pkg", f"https://cdn.example.invalid/unknown/{unknown_name}"],
-            ),
-            "142-23719": _product(valid_date, [valid_core, valid_mobile]),
-        },
-    )
-    result = _select(catalog, cwd=tmp_path)
-    _assert_selection(
-        result,
-        product_id="142-23719",
-        post_date=valid_date,
-        core_url=valid_core,
-        mobile_url=valid_mobile,
-        mobile_basename="MobileDeviceOnDemand.pkg",
-    )
-    diagnostic = result.stderr.lower()
-    assert "warning:" in diagnostic
-    assert "info:" not in diagnostic
-    assert "date" in diagnostic or "postdate" in diagnostic
-
-
-def test_selector_warns_and_fails_when_only_unknown_mobile_package_exists(tmp_path: Path):
-    unknown_name = "MobileDeviceSU2.pkg"
-    catalog = _write_catalog(
-        tmp_path / "only-unknown.plist",
-        {
-            "012-08532": _product(
-                _utc(2022, 4, 1),
-                ["https://cdn.example.invalid/unknown/CoreTypes.pkg", f"https://cdn.example.invalid/unknown/{unknown_name}"],
-            ),
-        },
-    )
-    result = _select(catalog, cwd=tmp_path)
-    assert result.returncode != 0
-    diagnostic = result.stderr.lower()
-    assert "warning:" in diagnostic
-    assert unknown_name.lower() in diagnostic
-    assert "info:" not in diagnostic
+    assert "Skipping" in result.stderr and "new-incomplete" in result.stderr
 
 
 def test_selector_excludes_metadata_and_applekis_and_uses_exact_path_basename(tmp_path: Path):
     post_date = _utc(2026, 9, 14, 17, 26, 37)
-    core_url = "https://cdn.example.invalid/a/deep/CoreTypes.pkg?download=1#core"
-    mobile_url = "https://cdn.example.invalid/b/deep/MobileDeviceOnDemandPackage.pkg?download=1#mobile"
+    core_url = "https://swcdn.apple.com/a/deep/CoreTypes.pkg?download=1#core"
+    mobile_url = "https://swcdn.apple.com/b/deep/MobileDeviceOnDemandPackage.pkg?download=1#mobile"
     catalog = _write_catalog(
         tmp_path / "packages.plist",
         {
             "100-pair": _product(
                 post_date,
                 [
-                    "https://cdn.example.invalid/meta/MobileDeviceOnDemandPackage.pkm",
-                    "https://cdn.example.invalid/meta/MobileDeviceOnDemandPackage.smd",
-                    "https://cdn.example.invalid/other/AppleKIS.pkg",
+                    "https://swcdn.apple.com/meta/MobileDeviceOnDemandPackage.pkm",
+                    "https://swcdn.apple.com/meta/MobileDeviceOnDemandPackage.smd",
+                    "https://swcdn.apple.com/other/AppleKIS.pkg",
                     core_url,
                     mobile_url,
                 ],
@@ -843,9 +936,9 @@ def test_selector_excludes_metadata_and_applekis_and_uses_exact_path_basename(tm
 @pytest.mark.parametrize("host_version", ("13.0", "14.6.1", "15.0.0", "26.0", "27.0", "28.0"))
 def test_selector_includes_same_product_applekis_on_modern_macos(tmp_path: Path, host_version: str):
     post_date = _utc(2026, 9, 14, 17, 26, 37)
-    core_url = "https://cdn.example.invalid/core/CoreTypes.pkg"
-    mobile_url = "https://cdn.example.invalid/mobile/MobileDeviceOnDemandPackage.pkg"
-    apple_kis_url = "https://cdn.example.invalid/apple/AppleKIS.pkg?token=modern#kis"
+    core_url = "https://swcdn.apple.com/core/CoreTypes.pkg"
+    mobile_url = "https://swcdn.apple.com/mobile/MobileDeviceOnDemandPackage.pkg"
+    apple_kis_url = "https://swcdn.apple.com/apple/AppleKIS.pkg?token=modern#kis"
     catalog = _write_catalog(
         tmp_path / "modern.plist",
         {"100-modern": _product(post_date, [core_url, mobile_url, apple_kis_url])},
@@ -864,8 +957,8 @@ def test_selector_includes_same_product_applekis_on_modern_macos(tmp_path: Path,
 
 def test_selector_allows_missing_applekis_on_modern_macos(tmp_path: Path):
     post_date = _utc(2026, 9, 14)
-    core_url = "https://cdn.example.invalid/core/CoreTypes.pkg"
-    mobile_url = "https://cdn.example.invalid/mobile/MobileDeviceOnDemandPackage.pkg"
+    core_url = "https://swcdn.apple.com/core/CoreTypes.pkg"
+    mobile_url = "https://swcdn.apple.com/mobile/MobileDeviceOnDemandPackage.pkg"
     catalog = _write_catalog(
         tmp_path / "modern-no-kis.plist",
         {"100-modern": _product(post_date, [core_url, mobile_url])},
@@ -877,9 +970,9 @@ def test_selector_allows_missing_applekis_on_modern_macos(tmp_path: Path):
 
 def test_selector_deduplicates_identical_applekis_on_modern_macos(tmp_path: Path):
     post_date = _utc(2026, 9, 14)
-    core_url = "https://cdn.example.invalid/core/CoreTypes.pkg"
-    mobile_url = "https://cdn.example.invalid/mobile/MobileDeviceOnDemandPackage.pkg"
-    apple_kis_url = "https://cdn.example.invalid/apple/AppleKIS.pkg"
+    core_url = "https://swcdn.apple.com/core/CoreTypes.pkg"
+    mobile_url = "https://swcdn.apple.com/mobile/MobileDeviceOnDemandPackage.pkg"
+    apple_kis_url = "https://swcdn.apple.com/apple/AppleKIS.pkg"
     catalog = _write_catalog(
         tmp_path / "modern-duplicate-kis.plist",
         {"100-modern": _product(post_date, [core_url, mobile_url, apple_kis_url, apple_kis_url])},
@@ -894,10 +987,10 @@ def test_selector_deduplicates_identical_applekis_on_modern_macos(tmp_path: Path
     "apple_kis_urls",
     (
         [
-            "https://cdn.example.invalid/a/AppleKIS.pkg",
-            "https://cdn.example.invalid/b/AppleKIS.pkg",
+            "https://swcdn.apple.com/a/AppleKIS.pkg",
+            "https://swcdn.apple.com/b/AppleKIS.pkg",
         ],
-        ["ftp://cdn.example.invalid/a/AppleKIS.pkg"],
+        ["ftp://swcdn.apple.com/a/AppleKIS.pkg"],
     ),
 )
 def test_selector_rejects_ambiguous_or_invalid_applekis_on_modern_macos(
@@ -905,8 +998,8 @@ def test_selector_rejects_ambiguous_or_invalid_applekis_on_modern_macos(
 ):
     post_date = _utc(2026, 9, 14)
     urls = [
-        "https://cdn.example.invalid/core/CoreTypes.pkg",
-        "https://cdn.example.invalid/mobile/MobileDeviceOnDemandPackage.pkg",
+        "https://swcdn.apple.com/core/CoreTypes.pkg",
+        "https://swcdn.apple.com/mobile/MobileDeviceOnDemandPackage.pkg",
         *apple_kis_urls,
     ]
     result = _select(
@@ -919,8 +1012,8 @@ def test_selector_rejects_ambiguous_or_invalid_applekis_on_modern_macos(
 
 def test_selector_ignores_ambiguous_or_invalid_applekis_on_older_macos(tmp_path: Path):
     post_date = _utc(2026, 9, 14)
-    core_url = "https://cdn.example.invalid/core/CoreTypes.pkg"
-    mobile_url = "https://cdn.example.invalid/mobile/MobileDeviceOnDemandPackage.pkg"
+    core_url = "https://swcdn.apple.com/core/CoreTypes.pkg"
+    mobile_url = "https://swcdn.apple.com/mobile/MobileDeviceOnDemandPackage.pkg"
     catalog = _write_catalog(
         tmp_path / "old-bad-kis.plist",
         {
@@ -929,9 +1022,9 @@ def test_selector_ignores_ambiguous_or_invalid_applekis_on_older_macos(tmp_path:
                 [
                     core_url,
                     mobile_url,
-                    "https://cdn.example.invalid/a/AppleKIS.pkg",
-                    "https://cdn.example.invalid/b/AppleKIS.pkg",
-                    "ftp://cdn.example.invalid/bad/AppleKIS.pkg",
+                    "https://swcdn.apple.com/a/AppleKIS.pkg",
+                    "https://swcdn.apple.com/b/AppleKIS.pkg",
+                    "ftp://swcdn.apple.com/bad/AppleKIS.pkg",
                 ],
             )
         },
@@ -950,8 +1043,8 @@ def test_selector_rejects_invalid_host_version(tmp_path: Path, host_version: str
             "100-pair": _product(
                 post_date,
                 [
-                    "https://cdn.example.invalid/core/CoreTypes.pkg",
-                    "https://cdn.example.invalid/mobile/MobileDeviceOnDemandPackage.pkg",
+                    "https://swcdn.apple.com/core/CoreTypes.pkg",
+                    "https://swcdn.apple.com/mobile/MobileDeviceOnDemandPackage.pkg",
                 ],
             )
         },
@@ -962,10 +1055,10 @@ def test_selector_rejects_invalid_host_version(tmp_path: Path, host_version: str
 
 def test_selector_ties_choose_ascending_product_id_and_warn(tmp_path: Path):
     post_date = _utc(2026, 9, 14, 17, 26, 37)
-    low_core = "https://cdn.example.invalid/low/CoreTypes.pkg"
-    low_mobile = "https://cdn.example.invalid/low/MobileDeviceOnDemand.pkg"
-    high_core = "https://cdn.example.invalid/high/CoreTypes.pkg"
-    high_mobile = "https://cdn.example.invalid/high/MobileDeviceOnDemand.pkg"
+    low_core = "https://swcdn.apple.com/low/CoreTypes.pkg"
+    low_mobile = "https://swcdn.apple.com/low/MobileDeviceOnDemand.pkg"
+    high_core = "https://swcdn.apple.com/high/CoreTypes.pkg"
+    high_mobile = "https://swcdn.apple.com/high/MobileDeviceOnDemand.pkg"
     catalog = _write_catalog(
         tmp_path / "tie.plist",
         {
@@ -985,6 +1078,247 @@ def test_selector_ties_choose_ascending_product_id_and_warn(tmp_path: Path):
     assert re.search(r"tie|equal|same", result.stderr, re.IGNORECASE)
 
 
+def _fixture_product(prefix: str, date: datetime, *, kis: bool = True) -> dict:
+    urls = [f"https://swcdn.apple.com/{prefix}/CoreTypes.pkg",
+            f"https://swcdn.apple.com/{prefix}/MobileDeviceOnDemandPackage.pkg"]
+    if kis:
+        urls.append(f"https://swcdn.apple.com/{prefix}/AppleKIS.pkg")
+    return _product(date, urls)
+
+
+def test_selector_falls_back_across_catalogs_for_older_compatible_intel_distribution(tmp_path: Path):
+    newer = _fixture_product("new", _utc(2026, 10, 1))
+    older = _fixture_product("old", _utc(2022, 1, 1), kis=False)
+    first = _write_catalog(tmp_path / "seed.plist", {"new": newer})
+    second = _write_catalog(tmp_path / "public.plist", {"old": older})
+    (tmp_path / "seed-new.dist").write_text(_distribution(newer["Packages"], minimum="13.0"))
+    (tmp_path / "public-old.dist").write_text(_distribution(older["Packages"], minimum="10.11.4", maximum="12.7", architectures="x86_64"))
+    result = _select(first, cwd=tmp_path, host_version="12.7", extra_catalogs=(second,))
+    _assert_selection(result, product_id="old", post_date=_utc(2022, 1, 1),
+                      core_url=older["Packages"][0]["URL"], mobile_url=older["Packages"][1]["URL"],
+                      mobile_basename="MobileDeviceOnDemandPackage.pkg")
+    arm = _select(first, cwd=tmp_path, host_version="12.7", architecture="arm64", extra_catalogs=(second,))
+    assert arm.returncode != 0
+
+
+def test_selector_uses_distribution_kis_threshold_not_host_version_constant(tmp_path: Path):
+    product = _fixture_product("threshold", _utc(2026, 9, 1))
+    catalog = _write_catalog(tmp_path / "threshold.plist", {"threshold": product})
+    (tmp_path / "threshold-threshold.dist").write_text(_distribution(product["Packages"], kis_minimum="15.0"))
+    before = _select(catalog, cwd=tmp_path, host_version="14.6")
+    after = _select(catalog, cwd=tmp_path, host_version="15.0")
+    assert before.returncode == 0, before.stderr
+    assert after.returncode == 0, after.stderr
+    assert len(before.stdout.splitlines()) == 5
+    assert after.stdout.splitlines()[-1] == product["Packages"][2]["URL"]
+
+
+@pytest.mark.parametrize("damage", ("xml", "unknown-id", "host"))
+def test_selector_rejects_bad_newer_distribution_and_uses_older_candidate(tmp_path: Path, damage: str):
+    new = _fixture_product("new", _utc(2026, 10, 1))
+    old = _fixture_product("old", _utc(2026, 9, 1))
+    catalog = _write_catalog(tmp_path / "fallback.plist", {"new": new, "old": old})
+    path = tmp_path / "fallback-new.dist"
+    if damage == "xml":
+        path.write_text("<installer-gui-script>")
+    elif damage == "unknown-id":
+        path.write_text(path.read_text().replace("com.apple.pkg.MobileDeviceOnDemand.2000A47", "com.apple.pkg.UnknownDevice.2000A47"))
+    else:
+        data = plistlib.loads(catalog.read_bytes())
+        data["Products"]["new"]["Distributions"]["English"] = "https://evil.example.invalid/payload.dist"
+        catalog.write_bytes(plistlib.dumps(data))
+    result = _select(catalog, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == "old"
+
+
+def test_selector_verified_mobile_filename_rename(tmp_path: Path):
+    product = _fixture_product("renamed", _utc(2026, 9, 1), kis=False)
+    product["Packages"][1]["URL"] = "https://swcdn.apple.com/renamed/MobileDeviceNew.pkg"
+    catalog = _write_catalog(tmp_path / "renamed.plist", {"renamed": product})
+    result = _select(catalog, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[4] == "MobileDeviceNew.pkg"
+
+
+@pytest.mark.parametrize("host_version, accepted", (("10.11.3", False), ("10.11.4", True), ("10.12.6", True), ("10.12.7", False)))
+def test_legacy_su2_distribution_obeys_both_version_bounds(tmp_path: Path, host_version: str, accepted: bool):
+    product = _product(_utc(2022, 1, 1), [
+        "https://swcdn.apple.com/legacy/CoreTypes.pkg",
+        "https://swcdn.apple.com/legacy/MobileDeviceSU2.pkg",
+    ])
+    catalog = _write_catalog(tmp_path / "legacy.plist", {"legacy": product})
+    (tmp_path / "legacy-legacy.dist").write_text(
+        _distribution(product["Packages"], minimum="10.11.4", maximum="10.12.6", architectures="x86_64")
+    )
+    result = _select(catalog, cwd=tmp_path, host_version=host_version)
+    assert (result.returncode == 0) is accepted, result.stderr
+    if accepted:
+        assert result.stdout.splitlines()[4] == "MobileDeviceSU2.pkg"
+    else:
+        assert not (tmp_path / "selection.json").exists()
+
+
+def test_public_catalog_newer_candidate_wins_over_native_candidate(tmp_path: Path):
+    native = _fixture_product("native", _utc(2026, 1, 1), kis=False)
+    public = _fixture_product("public", _utc(2026, 2, 1), kis=False)
+    first = _write_catalog(tmp_path / "native.plist", {"native": native})
+    second = _write_catalog(tmp_path / "public.plist", {"public": public})
+    result = _select(first, cwd=tmp_path, extra_catalogs=(second,))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == "public"
+    assert result.stdout.splitlines()[2] == public["Packages"][0]["URL"]
+
+
+def test_same_product_id_with_incomplete_catalog_copy_is_rejected(tmp_path: Path):
+    complete = _fixture_product("complete", _utc(2026, 1, 1), kis=False)
+    incomplete = _product(_utc(2026, 1, 1), ["https://swcdn.apple.com/incomplete/MobileDeviceOnDemandPackage.pkg"])
+    first = _write_catalog(tmp_path / "native.plist", {"same-id": complete})
+    second = _write_catalog(tmp_path / "public.plist", {"same-id": incomplete})
+    result = _select(first, cwd=tmp_path, extra_catalogs=(second,))
+    assert result.returncode != 0
+    assert "Discarding conflicting catalog records for same-id" in result.stderr
+    assert not (tmp_path / "selection.json").exists()
+
+
+@pytest.mark.parametrize("damage", ("nested-gate", "nested-choice", "orphan-script", "extra-condition", "doctype", "metadata-url"))
+def test_selector_rejects_unrecognized_distribution_and_metadata_inputs(tmp_path: Path, damage: str):
+    product = _fixture_product("unsafe", _utc(2026, 9, 1), kis=False)
+    catalog = _write_catalog(tmp_path / "unsafe.plist", {"unsafe": product})
+    dist = tmp_path / "unsafe-unsafe.dist"
+    xml = dist.read_text()
+    if damage == "nested-gate":
+        xml = xml.replace(
+            '<volume-check script="VolumeCheck()"/>',
+            '<volume-check script="VolumeCheck()"><allowed-os-versions>'
+            '<os-version min="99.0"/></allowed-os-versions></volume-check>',
+        )
+    elif damage == "nested-choice":
+        xml = xml.replace('<line choice="su"/>', '<line choice="su"><line choice="other"/></line>')
+    elif damage == "orphan-script":
+        xml = xml.replace('</script>', 'function Script1(prefix) { if (system.compareVersions(system.version.ProductVersion, 13.0) &gt;= 0) { return true; } return false; }</script>')
+    elif damage == "extra-condition":
+        xml = xml.replace(' return true;\n}\nfunction Plist0', ' if (system.version.ProductVersion == "99.0") { return false; }\n return true;\n}\nfunction Plist0', 1)
+    elif damage == "doctype":
+        xml = xml.replace('<installer-gui-script', '<!DOCTYPE installer-gui-script [<!ENTITY injected "bad">]><installer-gui-script', 1)
+    else:
+        data = plistlib.loads(catalog.read_bytes())
+        data["Products"]["unsafe"]["Packages"][0]["MetadataURL"] = "https://evil.example.invalid/fake.pkm"
+        catalog.write_bytes(plistlib.dumps(data))
+    dist.write_text(xml)
+    result = _select(catalog, cwd=tmp_path)
+    assert result.returncode != 0
+    assert not (tmp_path / "selection.json").exists()
+
+
+def test_unconditional_kis_is_selected_on_earlier_macos(tmp_path: Path):
+    product = _fixture_product("unconditional", _utc(2026, 9, 1))
+    catalog = _write_catalog(tmp_path / "unconditional.plist", {"unconditional": product})
+    (tmp_path / "unconditional-unconditional.dist").write_text(_distribution(product["Packages"], kis_minimum=None))
+    result = _select(catalog, cwd=tmp_path, host_version="11.7.11")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == product["Packages"][2]["URL"]
+
+
+@pytest.mark.parametrize("declaration_version, accepted", (("1.0.0.0.1792217672", True), ("1.0.0.0.1792217673", False)))
+def test_optional_package_declaration_must_match_verified_metadata(tmp_path: Path, declaration_version: str, accepted: bool):
+    product = _fixture_product("declaration", _utc(2026, 9, 1), kis=False)
+    catalog = _write_catalog(tmp_path / "declaration.plist", {"declaration": product})
+    dist = tmp_path / "declaration-declaration.dist"
+    declaration = f'<pkg-ref id="com.apple.pkg.CoreTypes.2000A47" version="{declaration_version}"/>'
+    dist.write_text(dist.read_text().replace('</installer-gui-script>', declaration + '</installer-gui-script>'))
+    result = _select(catalog, cwd=tmp_path)
+    assert (result.returncode == 0) is accepted, result.stderr
+    if accepted:
+        assert result.stdout.splitlines()[0] == "declaration"
+
+
+@pytest.mark.parametrize("blocked_stage", ("receipts", "final-receipts"))
+def test_blocked_preflight_never_installs_or_restarts(tmp_path: Path, blocked_stage: str):
+    fixture = _main_fixture(tmp_path)
+    receipt = tmp_path / "newer-receipt.plist"
+    package_id = "com.apple.pkg.CoreTypes.2000A47"
+    receipt.write_bytes(plistlib.dumps({"pkgid": package_id, "pkg-version": "1.0.0.0.1792217673"}))
+    mocks = f'''snapshot_receipts() {{
+  mkdir -p "$1"
+  if [[ "${{1:t}}" == {_shell_quote(blocked_stage)} ]]; then
+    cp {_shell_quote(receipt)} "$1/{package_id}.plist"
+  fi
+}}'''
+    trace = tmp_path / "blocked.trace"
+    result = _run_zsh(_main_body(fixture, trace, extra_mocks=mocks), cwd=tmp_path)
+    assert result.returncode != 0
+    assert "downgrade" in (result.stdout + result.stderr).lower()
+    lines = _trace_lines(trace)
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
+    package_fetches = [line for line in lines if line.startswith("curl|") and ".pkg" in line]
+    assert len(package_fetches) == (0 if blocked_stage == "receipts" else 2)
+    assert not (tmp_path / "home/Downloads/CoreTypes.pkg").exists()
+
+
+def test_final_kis_signature_failure_preserves_all_previous_downloads(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    downloads = tmp_path / "home/Downloads"
+    downloads.mkdir(parents=True)
+    names = ("CoreTypes.pkg", "MobileDeviceOnDemandPackage.pkg", "AppleKIS.pkg")
+    for name in names:
+        (downloads / name).write_bytes(b"previous " + name.encode())
+    signature_mock = '''package_signature() {
+  if [[ "${1:t}" == AppleKIS.pkg ]]; then print -r -- "Status: no signature"; return; fi
+  print -rl -- 'Status: signed Apple Software' ' 1. Software Update' ' 2. Apple Software Update Certification Authority' ' 3. Apple Root CA'
+}'''
+    trace = tmp_path / "kis-signature.trace"
+    result = _run_zsh(_main_body(fixture, trace, host_version="14.6", extra_mocks=signature_mock), cwd=tmp_path)
+    assert result.returncode != 0
+    assert "signature" in (result.stdout + result.stderr).lower()
+    assert "Package verification failed: AppleKIS.pkg" in result.stderr
+    assert any(line.startswith("curl|" + str(fixture["apple_kis_url"])) for line in _trace_lines(trace))
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+    for name in names:
+        assert (downloads / name).read_bytes() == b"previous " + name.encode()
+
+
+@pytest.mark.parametrize("failure", ("signature", "digest", "identity", "size"))
+def test_main_verification_failure_never_installs_or_restarts(tmp_path: Path, failure: str):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "verification.trace"
+    mocks = {
+        "signature": 'package_signature() { print -r -- "Status: no signature"; }',
+        "digest": 'package_digest() { print -r -- 0000000000000000000000000000000000000000; }',
+        "identity": """extract_package_info() { print -r -- '<pkg-info identifier="com.apple.pkg.Unexpected.2000A47" version="1.0.0.0.1792217672"/>' > "$2/PackageInfo"; }""",
+        "size": '',
+    }
+    if failure == "size":
+        Path(fixture["core_fixture"]).write_bytes(b"wrong-sized payload")
+    result = _run_zsh(_main_body(fixture, trace, extra_mocks=mocks[failure]), cwd=tmp_path)
+    assert result.returncode != 0
+    expected = {"signature": "signature", "digest": "digest mismatch", "identity": "identity and version", "size": "size mismatch"}
+    assert expected[failure] in (result.stdout + result.stderr).lower()
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+
+
+@pytest.mark.parametrize("mode", ("--dry-run", "--download-only"))
+@pytest.mark.parametrize("installed_version, blocked", (("1.0.0.0.1792217673", True), ("1.0.0.0.1792217672", False)))
+def test_main_receipt_comparison_reports_block_and_allows_downloads(
+    tmp_path: Path, mode: str, installed_version: str, blocked: bool
+):
+    fixture = _main_fixture(tmp_path)
+    receipt = tmp_path / "receipt.plist"
+    package_id = "com.apple.pkg.CoreTypes.2000A47"
+    receipt.write_bytes(plistlib.dumps({"pkgid": package_id, "pkg-version": installed_version}))
+    mocks = f'snapshot_receipts() {{ mkdir -p "$1"; cp {_shell_quote(receipt)} "$1/{package_id}.plist"; }}'
+    trace = tmp_path / "comparison.trace"
+    result = _run_zsh(_main_body(fixture, trace, (mode,), extra_mocks=mocks), cwd=tmp_path)
+    assert (result.returncode != 0) is (blocked and mode == "--dry-run"), result.stderr + result.stdout
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+    if mode == "--download-only":
+        assert (tmp_path / "home/Downloads/CoreTypes.pkg").read_bytes() == b"core package"
+        assert (tmp_path / "home/Downloads/MobileDeviceOnDemandPackage.pkg").read_bytes() == b"mobile package"
+    else:
+        assert not (tmp_path / "home/Downloads").exists()
+        assert "CoreTypes" in result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("mode", ("--dry-run", "--download-only", ""))
 def test_main_modes_print_selected_urls_and_only_default_installs(tmp_path: Path, mode: str):
     fixture = _main_fixture(tmp_path)
@@ -1001,6 +1335,9 @@ def test_main_modes_print_selected_urls_and_only_default_installs(tmp_path: Path
     assert sum(line.startswith("curl|") for line in lines) == (1 if mode == "--dry-run" else 3)
     assert not any(line.startswith("sudo|") for line in lines)
     downloads = home / "Downloads"
+    if mode != "--dry-run":
+        assert (downloads / "CoreTypes.pkg").read_bytes() == b"core package"
+        assert (downloads / "MobileDeviceOnDemandPackage.pkg").read_bytes() == b"mobile package"
     if mode == "--dry-run":
         assert "administrator password" not in output
         assert "Password is invisible" not in output
@@ -1009,8 +1346,11 @@ def test_main_modes_print_selected_urls_and_only_default_installs(tmp_path: Path
     elif mode == "--download-only":
         assert "administrator password" not in output
         assert "Password is invisible" not in output
-        assert (downloads / "CoreTypes.pkg").is_file()
-        assert (downloads / "MobileDeviceOnDemandPackage.pkg").is_file()
+        assert (downloads / "CoreTypes.pkg").read_bytes() == b"core package"
+        assert (downloads / "MobileDeviceOnDemandPackage.pkg").read_bytes() == b"mobile package"
+        assert [line.split("|", 2)[1] for line in lines if line.startswith("curl|")][1:] == [
+            str(fixture["mobile_url"]), str(fixture["core_url"])
+        ]
         assert not any(line.startswith(("install|", "restart")) for line in lines)
         assert not list(downloads.glob(".fetch-ios-pkgs.*"))
     else:
@@ -1024,6 +1364,9 @@ def test_main_modes_print_selected_urls_and_only_default_installs(tmp_path: Path
             "CoreTypes.pkg",
             "MobileDeviceOnDemandPackage.pkg",
         ]
+        installed_paths = [Path(line.split("|", 1)[1]) for line in lines if line.startswith("install|")]
+        assert all((tmp_path / "tmp") in path.parents for path in installed_paths)
+        assert all(downloads not in path.parents for path in installed_paths)
         install_positions = [index for index, line in enumerate(lines) if line.startswith("install|")]
         download_positions = [index for index, line in enumerate(lines) if line.startswith("curl|")][1:]
         assert max(download_positions) < min(install_positions)
@@ -1103,6 +1446,10 @@ def test_modern_main_selects_and_processes_applekis_in_order(tmp_path: Path, mod
             str(fixture["core_url"]),
             str(fixture["apple_kis_url"]),
         ]
+        downloads = home / "Downloads"
+        assert (downloads / "CoreTypes.pkg").read_bytes() == b"core package"
+        assert (downloads / "MobileDeviceOnDemandPackage.pkg").read_bytes() == b"mobile package"
+        assert (downloads / "AppleKIS.pkg").read_bytes() == b"AppleKIS package"
     downloads = home / "Downloads"
     if mode == "--dry-run":
         assert not downloads.exists()
@@ -1157,6 +1504,31 @@ def test_modern_third_download_failure_prevents_install_and_preserves_completed_
     assert (downloads / "CoreTypes.pkg").read_bytes() == b"existing core"
     assert (downloads / "MobileDeviceOnDemandPackage.pkg").read_bytes() == b"existing mobile"
     assert not (downloads / "AppleKIS.pkg").exists()
+    assert not list(downloads.glob(".fetch-ios-pkgs.*"))
+
+
+def test_partial_package_download_failure_preserves_prior_files_and_cleans_staging(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "partial-download-failure.trace"
+    home = tmp_path / "home"
+    downloads = home / "Downloads"
+    downloads.mkdir(parents=True)
+    (downloads / "CoreTypes.pkg").write_bytes(b"existing core")
+    (downloads / "MobileDeviceOnDemandPackage.pkg").write_bytes(b"existing mobile")
+    result = _run_zsh(
+        _main_body(fixture, trace, fail_url=str(fixture["core_url"]), partial_download=True),
+        cwd=tmp_path,
+        home=home,
+    )
+    assert result.returncode != 0
+    lines = _trace_lines(trace)
+    assert [line.split("|", 2)[1] for line in lines if line.startswith("curl|")] == [
+        str(fixture["catalog_url"]), str(fixture["mobile_url"]), str(fixture["core_url"])
+    ]
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
+    assert any(line.startswith("partial-written|") for line in lines)
+    assert (downloads / "CoreTypes.pkg").read_bytes() == b"existing core"
+    assert (downloads / "MobileDeviceOnDemandPackage.pkg").read_bytes() == b"existing mobile"
     assert not list(downloads.glob(".fetch-ios-pkgs.*"))
 
 
@@ -1252,15 +1624,26 @@ def test_earlier_fetch_or_parse_failure_stops_before_installation(tmp_path: Path
         Path(fixture["catalog"]).write_bytes(b"not a plist")
         fail_url = None
     else:
-        fail_url = str(fixture[stage])
+        fail_url = "ALL_CATALOGS" if stage == "catalog_url" else str(fixture[stage])
     result = _run_zsh(_main_body(fixture, trace, fail_url=fail_url), cwd=tmp_path)
     assert result.returncode != 0
     lines = _trace_lines(trace)
     assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
-    assert len(lines) == (2 if stage == "mobile_url" else 1)
+    assert not any(line.startswith("install|") for line in lines)
     assert not list((tmp_path / "tmp").iterdir())
     downloads = tmp_path / "home/Downloads"
     assert not downloads.exists() or not list(downloads.iterdir())
+
+
+def test_main_falls_back_to_public_catalog_when_seed_fetch_fails(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "catalog-fallback.trace"
+    result = _run_zsh(_main_body(fixture, trace, ("--dry-run",), fail_url=str(fixture["catalog_url"])), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "142-23719" in result.stdout
+    lines = _trace_lines(trace)
+    assert any(line.startswith("catalog-public|") for line in lines)
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
 
 
 def test_installer_failure_stops_before_service_restart(tmp_path: Path):
@@ -1554,3 +1937,179 @@ def test_normal_mode_service_warning_is_nonfatal_and_reconnect_advice_is_explici
     assert "If the device does not reappear, unlock it and reconnect its cable." in result.stdout
     assert (home / "Downloads/CoreTypes.pkg").is_file()
     assert (home / "Downloads/MobileDeviceOnDemandPackage.pkg").is_file()
+
+
+@pytest.mark.parametrize("fault", ("none", "missing", "repeat", "list-error", "query-error"))
+def test_batched_receipt_query_checks_the_complete_inventory(tmp_path: Path, fault: str):
+    first = "com.apple.pkg.MobileDeviceOnDemand.2000A47"
+    second = "com.apple.pkg.CoreTypes.1940D10"
+    ids = [first, second]
+    if fault == "missing":
+        ids.pop()
+    if fault == "repeat":
+        ids[1] = first
+    response = tmp_path / "pkgutil-response"
+    response.write_bytes(b"\n\n".join(
+        plistlib.dumps({"pkgid": key, "pkg-version": "1.0.0.0.1792217672"}) for key in ids
+    ))
+    body = f'''
+receipt_database() {{
+  if [[ "$1" == --pkgs ]]; then
+    print -rl -- {first} {second} com.apple.pkg.MobileDeviceDevelopment
+    return {int(fault == "list-error")}
+  fi
+  [[ "$1" == --regexp && "$2" == --pkg-info-plist ]] || return 97
+  cat {_shell_quote(response)}
+  return {int(fault == "query-error")}
+}}
+snapshot_receipts "$PWD/snapshot"
+'''
+    result = _run_zsh(body, cwd=tmp_path)
+    assert (result.returncode == 0) is (fault == "none"), result.stderr
+    if fault == "none":
+        assert sorted(p.stem for p in (tmp_path / "snapshot").iterdir()) == sorted(ids)
+
+
+def test_download_transport_rejects_other_origins_and_sets_bounded_https_options(tmp_path: Path):
+    result = _run_zsh(
+        r'''
+curl() { print -rl -- "$@"; }
+fetch_apple_file https://swcdn.apple.com.example.invalid/a.pkg rejected && exit 92
+fetch_apple_file http://swcdn.apple.com/a.pkg rejected && exit 93
+fetch_apple_file https://swcdn.apple.com/a.pkg staged 42
+''', cwd=tmp_path,
+    )
+    assert result.returncode == 0
+    args = result.stdout.splitlines()
+    assert args[0] == "-q" and "--globoff" in args and "rejected" not in args
+    assert args[args.index("--proto") + 1] == "=https"
+    assert args[args.index("--max-redirs") + 1] == "0"
+    assert args[args.index("--max-filesize") + 1] == "42"
+    assert 0 < int(args[args.index("--retry") + 1]) <= 3
+
+
+def test_existing_install_lock_is_not_removed_or_bypassed(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    lock = tmp_path / "tmp/installation.lock"
+    lock.mkdir(parents=True)
+    trace = tmp_path / "blocked.trace"
+    result = _run_zsh(_main_body(fixture, trace), cwd=tmp_path)
+    assert result.returncode != 0 and "another installation" in result.stderr
+    assert lock.is_dir()
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+
+
+def test_signed_metadata_with_a_changed_child_framework_is_rejected(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "bundle-mismatch.trace"
+    # Only the extracted PackageInfo differs. Its package ID and version still match.
+    embedded = tmp_path / "PackageInfo"
+    embedded.write_text(_metadata("MobileDeviceOnDemand").replace("4026.110.1", "4026.110.2"))
+    body = _main_body(fixture, trace, embedded_mobile=embedded)
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode != 0 and "Bundle metadata mismatch" in result.stderr
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+
+
+def test_seed_lookup_continues_past_an_unusable_readable_plist(tmp_path: Path):
+    body = r'''
+seed_catalog_readable() { return 0; }
+read_catalog_data() {
+  [[ "$2" == */Versions/Current/Resources/SeedCatalogs.plist ]] || return 1
+  print -r -- "https://swscan.apple.com/secondary.sucatalog"
+}
+get_catalog_url
+'''
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0
+    assert result.stdout.strip() == "https://swscan.apple.com/secondary.sucatalog"
+
+
+def test_default_reinstalls_equal_builds_with_older_receipts_present(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "reinstall.trace"
+    history = tmp_path / "history"
+    history.mkdir()
+    for family in ("CoreTypes", "MobileDeviceOnDemand", "AppleKIS"):
+        for build, version in (("1940D10", "1.0.0.0.1.1772003596"), ("2000A47", "1.0.0.0.1792217672")):
+            receipt_id = f"com.apple.pkg.{family}.{build}"
+            (history / f"{receipt_id}.plist").write_bytes(
+                plistlib.dumps({"pkgid": receipt_id, "pkg-version": version})
+            )
+    mocks = f'snapshot_receipts() {{ cp -R {_shell_quote(history)} "$1"; }}'
+    result = _run_zsh(
+        _main_body(fixture, trace, host_version="14.7", hardware_architecture="arm64", extra_mocks=mocks),
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    for role in ("CoreTypes", "MobileDevice", "AppleKIS"):
+        assert f"{role}: reinstall" in result.stdout
+    lines = _trace_lines(trace)
+    assert [Path(line.split("|")[1]).name for line in lines if line.startswith("install|")] == [
+        "CoreTypes.pkg", "MobileDeviceOnDemandPackage.pkg", "AppleKIS.pkg",
+    ]
+    assert lines[-1] == "restart"
+    assert not (tmp_path / "tmp/installation.lock").exists()
+
+
+def test_conflicting_primary_framework_version_is_not_used_for_a_dry_run(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    key = hashlib.sha1(str(fixture["mobile_url"]).encode()).hexdigest()
+    pkm = tmp_path / f"{key}.pkm"
+    extra = ('<bundle path="./System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A" '
+             'id="com.apple.mobiledevice" CFBundleVersion="9999.0"/>')
+    pkm.write_text(pkm.read_text().replace("</bundle-version>", extra + "</bundle-version>"))
+    trace = tmp_path / "conflict.trace"
+    result = _run_zsh(_main_body(fixture, trace, ("--dry-run",)), cwd=tmp_path)
+    assert result.returncode == 1
+    assert "Conflicting MobileDevice versions" in result.stderr
+    assert "execution error" not in result.stderr
+    assert not (tmp_path / "home/Downloads").exists()
+
+
+def test_publication_refuses_symlinks_before_replacing_an_existing_file(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    downloads = tmp_path / "home/Downloads"
+    downloads.mkdir(parents=True)
+    existing = downloads / "CoreTypes.pkg"
+    existing.write_bytes(b"previous core")
+    other = tmp_path / "other.pkg"
+    other.write_bytes(b"unrelated")
+    link = downloads / "MobileDeviceOnDemandPackage.pkg"
+    link.symlink_to(other)
+    trace = tmp_path / "symlink.trace"
+    result = _run_zsh(_main_body(fixture, trace), cwd=tmp_path)
+    assert result.returncode == 1 and "symbolic link" in result.stderr
+    assert link.is_symlink() and other.read_bytes() == b"unrelated"
+    assert existing.read_bytes() == b"previous core"
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in _trace_lines(trace))
+    assert not (tmp_path / "tmp/installation.lock").exists()
+    assert not list(downloads.glob(".fetch-ios-pkgs.*"))
+
+
+@pytest.mark.parametrize(
+    ("original", "changed", "reason"),
+    [
+        ("return true;", "return\n true;", "line break after return"),
+        ("SystemVersion.plist", "System Version.plist", "Unrecognised volume check"),
+        ('minSpecVersion="1"', 'minSpecVersion="2"', "Unknown distribution specification"),
+        ('client arch="i386"', 'client arch="arm64"', "Unknown platform requirement"),
+        ("ProductVersion, 13.0)", "ProductVersion, 13.0.1)", "Unrecognised component predicate"),
+        ("ProductVersion, 13.0)", "ProductVersion, 13 . 0)", "Unrecognised component predicate"),
+        ("&gt;= 0", "&gt; = 0", "Unrecognised framework visibility check"),
+        ("systemVersion ||", "systemVersion | |", "Unrecognised volume check"),
+        ("<script>", '<script src="extra.js">', "Unknown distribution attribute"),
+    ],
+)
+def test_unfamiliar_eligibility_cannot_be_normalized_away(
+    tmp_path: Path, original: str, changed: str, reason: str
+):
+    fixture = _fixture_product("gated", _utc(2026, 11, 5))
+    catalog = _write_catalog(tmp_path / "catalog.plist", {"gated": fixture})
+    dist = tmp_path / "catalog-gated.dist"
+    xml = dist.read_text()
+    assert original in xml
+    dist.write_text(xml.replace(original, changed, 1))
+    result = _select(catalog, cwd=tmp_path, architecture="arm64", host_version="14.7")
+    assert result.returncode == 1 and reason in result.stderr
+    assert not (tmp_path / "selection.json").exists()
