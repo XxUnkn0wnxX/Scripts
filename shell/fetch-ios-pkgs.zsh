@@ -885,8 +885,16 @@ check_package_lock() {
 release_package_lock() {
   [[ -n "$1" ]] || return 0
   check_package_lock "$1" "$2" || return 1
-  # Finder and other macOS tools can leave files or directories at any depth.
-  /bin/rm -rf "$1" || print -ru2 -- "Warning: could not remove lock $1. Check it before retrying."
+  # Pin the directory before clearing metadata. A rename must never redirect
+  # recursive deletion into another run's lock. Stay on this volume.
+  if ! ( builtin cd -qP -- "$1" &&
+         [[ "$(package_lock_id .)" == "$2" ]] &&
+         /usr/bin/find -x . -mindepth 1 -delete ); then
+    print -ru2 -- "Warning: could not safely clear lock $1. Check it before retrying."
+    return 1
+  fi
+  check_package_lock "$1" "$2" || return 1
+  /bin/rmdir "$1" || print -ru2 -- "Warning: could not remove lock $1. Check it before retrying."
 }
 
 # The installer reopens verified files by path. A private child alone cannot

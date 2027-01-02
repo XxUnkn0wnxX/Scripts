@@ -114,7 +114,7 @@ Both download modes save verified copies in **`~/Downloads`**. The script compar
 
 The files keep their individual names, so the final replacements happen one at a time. If a replacement fails or the script catches Ctrl-C, a hangup or a termination request during that step, it attempts to restore the previous set. Wait for **Files saved in** before opening the packages.
 
-On exit, the script removes the lock folders it created, including any Finder files, sidecars and nested metadata. It checks each folder’s identity before cleanup and leaves a replaced lock alone. If it cannot restore the previous downloads, it keeps the Downloads lock and its backups for recovery. The separate install and restart lock can still be released.
+On exit, the script removes the lock folders it created, including any Finder files, sidecars and nested metadata. It verifies each folder from inside before clearing its contents. If another run takes over the same name, cleanup cannot follow that name into the new folder. If rollback fails, the script keeps the Downloads lock and backups for recovery and still releases its separate install and restart lock.
 
 After the full set passes, normal mode repeats the installed-version check under a lock shared by copies of this script. The installer reads the original verified files from the private folder in this order.
 

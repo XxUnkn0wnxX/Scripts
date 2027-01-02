@@ -2413,13 +2413,42 @@ fetch_ios_pkgs_main --restart
 def test_restart_warns_if_lock_removal_fails_without_masking_success(tmp_path: Path):
     result = _run_zsh(r'''
 restart_mobile_services() {
-  functions[/bin/rm]='return 1'
+  functions[/bin/rmdir]='return 1'
   return 0
 }
 fetch_ios_pkgs_main --restart
 ''', cwd=tmp_path)
     assert result.returncode == 0 and "could not remove lock" in result.stderr
     assert (tmp_path / "tmp/installation.lock").is_dir()
+
+
+@pytest.mark.parametrize("swap_at", ("checked", "pinned"))
+def test_lock_cleanup_cannot_follow_a_late_directory_swap(tmp_path: Path, swap_at: str):
+    body = f'SWAP_AT={swap_at}\n' + r'''
+swap_lock() {
+  local folder="$TMPDIR/installation.lock"
+  /bin/mv "$folder" "$TMPDIR/original" || return 1
+  /bin/mkdir -p "$folder/save.other/previous" || return 1
+  print -rn -- untouched > "$folder/save.other/previous/CoreTypes.pkg"
+}
+restart_mobile_services() {
+  print -rn -- finder > "$TMPDIR/installation.lock/.DS_Store" || return 1
+  if [[ "$SWAP_AT" == checked ]]; then
+    functions[original_check]=$functions[check_package_lock]
+    functions[check_package_lock]='original_check "$@" || return 1; swap_lock'
+  else
+    functions[/usr/bin/find]='swap_lock || return 1; command /usr/bin/find "$@"'
+  fi
+}
+fetch_ios_pkgs_main --restart
+'''
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    original = tmp_path / "tmp/original"
+    assert original.is_dir()
+    assert (tmp_path / "tmp/installation.lock/save.other/previous/CoreTypes.pkg").read_bytes() == b"untouched"
+    assert (original / ".DS_Store").exists() == (swap_at == "checked")
+    assert "Warning:" in result.stderr
 
 
 def test_restart_cannot_use_an_unverifiable_new_lock(tmp_path: Path):
