@@ -27,7 +27,9 @@ The original overhaul was published to develop at `2dd2fad`. The remote master b
 
 The user then requested a manual-only workflow, a develop-only push and a run on the new revision. GitHub’s default branch is master. A first manual dispatch can be unavailable until the workflow is registered there. Keep the trigger and branch restrictions intact. Check the remote revision and any existing dispatch before retrying. Treat missing registration as a launch blocker, never as a passed CI run.
 
-The manual workflow passed local validation with actionlint 1.7.12 and an independent review. On Intel Big Sur the native host step passed and the exact offline command ran 171 tests in 31.62 s with no skips. Wrong refs, a mismatched commit, an unexpected CPU, empty results and skipped tests all failed their respective checks. This is local evidence only. T04.02 requires the remote dispatch result on the published revision.
+The manual workflow passed local validation with actionlint 1.7.12 and an independent review. On Intel Big Sur the native host step passed and the exact offline command ran 171 tests in 31.62 s with no skips. Wrong refs, a mismatched commit, an unexpected CPU, empty results and skipped tests all failed their respective checks. This is local evidence only. The develop-only push of `67ae0a7` was verified. The workflow was absent from the default branch. CLI and direct API dispatch returned HTTP 404 and no run was created.
+
+The user authorised automatic runs only when the script, its tests or its own workflow change. The develop push filter passed 17 local branch and path checks. Live Apple checks are still manual and isolated. The delivery report records the exact push run and job results. Check the run for the matching SHA before any retry. A queued Mac job is not a failure.
 
 ## Design decisions from review
 

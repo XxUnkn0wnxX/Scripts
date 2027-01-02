@@ -25,9 +25,10 @@
 | [x] | T03.02 | Polished guide, test instructions, links and independent final review of code, tests and documentation complete. |
 | [x] | T03.03 | Verified the develop-only push of `2dd2fad`. Remote master stayed at `75bb178`. |
 
-## G04 · Manual macOS CI
+## G04 · Script-specific macOS CI
 
 | Done | Task | Acceptance |
 | --- | --- | --- |
 | [x] | T04.01 | One script-specific manual workflow, guarded to develop, with native Mac checks, complete offline coverage, local validation and usage instructions. |
-| [ ] | T04.02 | Develop-only publication and verification of the requested manual run on the published commit. |
+| [x] | T04.02 | Verified the develop-only push at `67ae0a7` and both manual dispatch responses. GitHub returned HTTP 404 before a runner started. The user then authorised a scoped automatic launch. |
+| [ ] | T04.03 | Validate the restricted develop push paths and verify the resulting offline macOS run on the exact pushed commit. |

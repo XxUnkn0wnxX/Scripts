@@ -103,13 +103,13 @@ Fixtures exercise the real macOS metadata parser with generated catalogs, distri
 </details>
 
 <details>
-<summary>🍎 Run the manual GitHub Actions checks</summary>
+<summary>🍎 GitHub Actions on Intel and Apple Silicon</summary>
 
-The [Fetch iOS packages workflow](../../.github/workflows/fetch-ios-pkgs.yml) runs only by manual dispatch. Its jobs require the `develop` branch. Pushes, pull requests and schedules do not start them.
+The [Fetch iOS packages workflow](../../.github/workflows/fetch-ios-pkgs.yml) runs the offline suite on pushes to `develop` that change the script, Python files under `tests/fetch_ios_pkgs/` or the workflow itself. Documentation-only changes, unrelated scripts, other branches, tags and pull request events do not trigger it. A newer qualifying push replaces an unfinished automatic run. Manual runs stay independent.
 
-GitHub [requires the workflow on the default branch for initial registration](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch). While the file exists only on `develop` and the default branch is `master`, the **Run workflow** button may be unavailable and the CLI can return HTTP 404.
+Live Apple checks require a manual dispatch. GitHub [documents a default-branch requirement](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) for the **Run workflow** button. While this workflow exists only on `develop`, the button may be unavailable and an unregistered workflow can return HTTP 404.
 
-Once registered, select **Actions → Fetch iOS packages → Run workflow**, choose `develop` and pick an Apple check. The equivalent GitHub CLI command for the default run is
+For a manual run, choose `develop` and an Apple check. Once GitHub registers the workflow, you can request the default offline run from the repository root with the GitHub CLI.
 
 ```sh
 gh workflow run fetch-ios-pkgs.yml --ref develop -f apple_check=offline

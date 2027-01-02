@@ -1,7 +1,13 @@
 name: Fetch iOS packages
-run-name: Fetch iOS packages · ${{ inputs.apple_check }} · ${{ github.ref_name }}
+run-name: Fetch iOS packages · ${{ inputs.apple_check || 'offline' }} · ${{ github.ref_name }}
 
 on:
+  push:
+    branches: [develop]
+    paths:
+      - shell/fetch-ios-pkgs.zsh
+      - 'tests/fetch_ios_pkgs/**/*.py'
+      - .github/workflows/fetch-ios-pkgs.yml
   workflow_dispatch:
     inputs:
       apple_check:
@@ -15,6 +21,11 @@ on:
 
 permissions:
   contents: read
+
+# Supersede stale push runs without interrupting an explicit manual check.
+concurrency:
+  group: fetch-ios-pkgs-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   test:
@@ -80,11 +91,11 @@ jobs:
           PY
 
       - name: Preview Apple catalogs and compare installed versions
-        if: inputs.apple_check == 'metadata'
+        if: github.event_name == 'workflow_dispatch' && inputs.apple_check == 'metadata'
         run: /bin/zsh -f shell/fetch-ios-pkgs.zsh --dry-run
 
       - name: Verify Apple packages in temporary storage
-        if: inputs.apple_check == 'download-only'
+        if: github.event_name == 'workflow_dispatch' && inputs.apple_check == 'download-only'
         run: |
           export HOME="$RUNNER_TEMP/ios-download"
           mkdir -p "$HOME"
