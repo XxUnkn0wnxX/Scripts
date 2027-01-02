@@ -29,7 +29,7 @@ Check the detected macOS version, hardware architecture, Apple product ID, URLs 
 | `--restart` | Restart only `usbmuxd` offline. Skip catalogs, receipts, downloads and installation. Return a nonzero exit status if recovery cannot be confirmed. |
 | `--help` or `-h` | Show usage offline. |
 | `--debug` | Add discovery and service recovery diagnostics to the console. The selected mode still applies, including normal installation when no other mode is given. |
-| `--debug FILE` | Also save diagnostics to a new `.log` or `.txt` file. Use a filename that does not already exist. |
+| `--debug FILE` | Also write diagnostics to a `.log` or `.txt` file. **Overwrites the previous log** each time. |
 
 Choose at most one of `--dry-run`, `--download-only` and `--restart`. You can add `--debug` once to any mode. Installation and service recovery share a lock and can request administrator access. Password entry in Terminal is invisible.
 
@@ -52,7 +52,7 @@ Diagnostics go to standard error. Discovery traces show the target OS and hardwa
 
 During installation, Terminal shows the installer's verbose output (`-verboseR`) whether or not you use `--debug`.
 
-Relative filenames use the current directory. The script creates a private file and refuses existing files, directories and symbolic links before contacting Apple. If writing fails later, the script warns and continues with console diagnostics.
+Relative filenames use the current directory. Each run starts a fresh private log after argument validation. Reusing a writable regular file replaces its contents without prompting or appending. Choose another name to keep the previous run. Directories, symbolic links and special files are refused before any network or service activity. If writing fails later, the script warns and continues with console diagnostics.
 
 **Maintenance notices appear even without `--debug`.** An unfamiliar seed field, changed catalog structure or unsupported installer rule may mean the script needs an update. For example, a new field called `FutureSeed` could produce this notice.
 
@@ -166,7 +166,7 @@ The tests use `/bin/zsh` by default. To try another installed Zsh, set `FETCH_IO
 FETCH_IOS_PKGS_ZSH=/usr/local/bin/zsh python3 -m pytest -q tests/fetch_ios_pkgs
 ```
 
-Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Diagnostic tests cover maintenance notices, console and file traces across package, restart-only, and debug modes, private file creation and failed writes.
+Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Diagnostic tests cover maintenance notices, console and file traces across modes, private log creation and replacement, unsafe paths and failed writes.
 
 Save tests interrupt a three-package update, truncate a staged copy, fail a rename and replace a file during rollback. They check that prior files survive and recovery preserves unrelated changes. Lock tests add nested metadata, retry immediately, simulate cleanup failures and check that replacement folders, symlink targets and recovery backups survive.
 

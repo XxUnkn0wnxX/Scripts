@@ -12,7 +12,7 @@ No arguments     Verify versions, download packages, install CoreTypes then
 --dry-run        Check Apple metadata and installed versions without installing.
 --download-only  Verify and save packages in ~/Downloads without installing.
 --restart        Restart usbmuxd only, without downloading or installing packages.
---debug [FILE]   Trace discovery or recovery on stderr and optionally to a new .log or .txt.
+--debug [FILE]   Trace discovery or recovery on stderr. Create or overwrite a .log or .txt.
                  Debug alone still installs. Use --dry-run --debug for a preview.
 -h, --help       Show this help without fetching anything.
 
@@ -39,11 +39,20 @@ discovery_debug() {
 
 open_discovery_log() {
   setopt localoptions noclobber
+  local pending
   # On Zsh 5.0.5 a successful redirection preserves the previous exit status.
   if [[ ! -e "$1" && ! -L "$1" ]] && exec 3> "$1"; then
     return 0
+  elif [[ ! -L "$1" && -f "$1" && -w "$1" ]]; then
+    # Replace the name with a private file. Never truncate a hard-linked target.
+    pending="${1:h}/.fetch-ios-debug.$$.$RANDOM.$RANDOM"
+    if [[ ! -e "$pending" && ! -L "$pending" ]] && exec 3> "$pending"; then
+      replace_file "$pending" "$1" && return 0
+      exec 3>&-
+      /bin/rm -f "$pending"
+    fi
   fi
-  print -ru2 -- "Cannot create debug log. Choose a new writable file: $1"
+  print -ru2 -- "Cannot create or replace debug log. Choose a writable regular file: $1"
   return 1
 }
 
@@ -988,7 +997,7 @@ copy_download() { /bin/cp "$1" "$2"; }
 
 # Use the exact destination. BSD mv can treat a newly appeared directory
 # as a container and replace an unrelated file inside it.
-move_download() {
+replace_file() {
   /usr/bin/osascript -l JavaScript - "$1" "$2" <<'JXA'
 ObjC.import('Foundation');
 function run(argv) {
@@ -1024,7 +1033,7 @@ save_downloads() {
   for name in "${names[@]}"; do
     dest="$target_dir/$name"
     [[ "$(download_file_id "$dest")" == "${original_ids[$name]}" ]] &&
-      move_download "$publish_dir/$name" "$dest" &&
+      replace_file "$publish_dir/$name" "$dest" &&
       [[ "$(download_file_id "$dest")" == "${saved_ids[$name]}" ]] || return 1
   done
   publishing=0
@@ -1042,7 +1051,7 @@ restore_downloads() {
     elif [[ "${original_ids[$name]}" == absent ]]; then
       /bin/rm -f "$dest" || failed=1
     else
-      move_download "$publish_dir/previous/$name" "$dest" || failed=1
+      replace_file "$publish_dir/previous/$name" "$dest" || failed=1
     fi
   done
   return "$failed"

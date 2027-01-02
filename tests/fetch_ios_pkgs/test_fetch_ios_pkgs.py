@@ -1758,15 +1758,44 @@ def test_debug_traces_discovery_without_changing_the_mode(
     assert not list((tmp_path / "tmp").iterdir())
 
 
-@pytest.mark.parametrize("case", ("existing", "symlink", "dangling", "directory", "no-parent"))
+def test_debug_overwrites_existing_log_without_changing_other_links(tmp_path: Path):
+    prior = tmp_path / "original.txt"
+    prior.write_text("previous run\n" * 500)
+    prior.chmod(0o644)
+    log = tmp_path / "existing log.txt"
+    os.link(prior, log)
+    body = _main_body(_main_fixture(tmp_path), tmp_path / "calls", ("--debug", log.name, "--dry-run"))
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().startswith("[debug] Mode dry-run") and "previous run" not in log.read_text()
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert prior.read_text() == "previous run\n" * 500
+    assert prior.stat().st_mode & 0o777 == 0o644
+
+
+def test_debug_failed_replacement_preserves_log_and_stops_before_fetch(tmp_path: Path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log = logs / "previous.log"
+    log.write_text("old log")
+    trace = tmp_path / "calls"
+    body = _main_body(_main_fixture(tmp_path), trace, ("--debug", str(log)),
+                      extra_mocks="replace_file() { return 1; }")
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 1 and "Cannot create or replace debug log" in result.stderr
+    assert log.read_text() == "old log" and list(logs.iterdir()) == [log]
+    assert not trace.exists()
+
+
+@pytest.mark.parametrize("case", ("fifo", "symlink", "dangling", "directory", "no-parent"))
 def test_debug_refuses_unsafe_logs_before_network_or_install(tmp_path: Path, case: str):
     fixture = _main_fixture(tmp_path)
     trace = tmp_path / "calls"
     target = tmp_path / "prior.txt"
     target.write_text("unchanged")
     log = tmp_path / "output.log"
-    if case == "existing":
-        log = target
+    if case == "fifo":
+        os.mkfifo(log)
     elif case == "symlink":
         log.symlink_to(target)
     elif case == "dangling":
@@ -2263,13 +2292,15 @@ def test_restart_does_not_stop_a_replacement_seen_after_authorization(tmp_path: 
 
 @pytest.mark.parametrize("args", (("--restart", "--debug"), ("--debug", "service log.txt", "--restart")))
 def test_restart_starts_idle_job_and_traces_only_recovery(tmp_path: Path, args: tuple[str, ...]):
+    log = tmp_path / "service log.txt"
+    if len(args) == 3:
+        log.write_text("previous run")
     result, lines = _run_restart(tmp_path, ("-", "-", "456"), args=args)
     assert result.returncode == 0 and "STARTED with PID: 456" in result.stdout
     assert _service_changes(lines) == ["kickstart system/com.apple.usbmuxd"]
     assert "[debug] Requesting launchctl kickstart system/com.apple.usbmuxd" in result.stderr
     assert "Confirmed usbmuxd PID 456" in result.stderr and "987" not in result.stderr
     assert "catalog" not in result.stderr.lower() and "[debug]" not in result.stdout
-    log = tmp_path / "service log.txt"
     if len(args) == 3:
         assert log.stat().st_mode & 0o777 == 0o600
         assert log.read_text().splitlines() == [s for s in result.stderr.splitlines() if s.startswith("[debug]")]
@@ -2768,10 +2799,10 @@ copy_download() {
     print -r -- "fault|copy" >> "$TRACE"
   fi
 }
-functions[real_move_download]=$functions[move_download]
-move_download() {
+functions[real_replace_file]=$functions[replace_file]
+replace_file() {
   if [[ "$1" == */previous/* ]]; then
-    real_move_download "$@"
+    real_replace_file "$@"
     return $?
   fi
   if [[ "$FAIL_SAVE" == move && "$2" == */AppleKIS.pkg ]]; then
@@ -2784,7 +2815,7 @@ move_download() {
     print -rn -- unrelated > "$2/AppleKIS.pkg"
     print -r -- "fault|directory" >> "$TRACE"
   fi
-  real_move_download "$@" || return 1
+  real_replace_file "$@" || return 1
   print -r -- "moved|${2:t}" >> "$TRACE"
   if [[ "$2" == */MobileDeviceOnDemandPackage.pkg ]]; then
     case "$FAIL_SAVE" in

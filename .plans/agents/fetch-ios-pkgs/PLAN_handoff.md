@@ -124,3 +124,9 @@ On Intel Big Sur, 272 tests passed on system Zsh in 86.31 s. Review added a chec
 The pre-promotion audit held `4fb58a6` on develop. A directory swap after the last identity check could redirect recursive removal into a replacement lock. A fixture reproduced the loss of a simulated backup. Cleanup now enters the lock in a subshell, verifies the current directory and clears only its contents on the same volume. It rechecks the original path before removing the empty folder. Two tests swap the name before and after entering the directory and verify that the other run’s backup survives.
 
 The revised 275-test suite passed on system Zsh in 92.08 s. All 17 focused cases passed on Zsh 5.0.5, 5.3.1 and 5.9.2 in 13.28, 14.34 and 12.60 s. The revised commit requires a fresh independent audit and matching develop CI before promotion. Report the results and both remote refs in the delivery message.
+
+## Debug log replacement
+
+G09 reached both branches at `168ed94` after the [final CI run](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53271117380). T06.03 changes the original G06 behavior. Reusing a writable regular log now starts a new private file at the same name. Failed replacement leaves the old log intact. Other hard links retain the old contents. Directories, symbolic links and special files remain blocked.
+
+On Intel Big Sur, 35 focused checks passed in 16.79 s on system Zsh and 14 passed on each of Zsh 5.3.1 and 5.9.2 in 1.99 s and 1.24 s. Two isolated runs confirmed only the second run remained in the log with mode 0600. Service calls were simulated. The user requested promotion of this change after develop CI without a separate audit. The workflow and future promotion policy remain unchanged.

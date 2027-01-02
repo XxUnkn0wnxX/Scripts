@@ -55,6 +55,7 @@ Keep direct Apple downloads and the local installation path. The Mac’s true sy
 | --- | --- |
 | T06.01 | Add concise notices for unfamiliar seed, public release, catalog and product structures. Keep absent optional sources, transfer failures and ordinary incompatibility distinct. Never use diagnostic evidence to relax selection or trust checks. |
 | T06.02 | Trace discovery with `--debug`, optionally to a new private log, independently of install, dry run and download-only modes. Keep diagnostics separate from parser results. Test the modes, log safety, useful notices and fallback. Update the guide. |
+| T06.03 | Overwrite a writable regular `--debug FILE` by default with a fresh private log. Preserve unsafe-path checks and cover replacement and failures in tests, help and the guide. Promote this change after develop CI without a separate audit. |
 
 ## G07 · Audit the release candidate
 

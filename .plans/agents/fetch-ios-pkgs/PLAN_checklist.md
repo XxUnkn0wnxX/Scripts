@@ -47,6 +47,7 @@
 | --- | --- | --- |
 | [x] | T06.01 | Potential Apple format changes get actionable notices. Expected absences, outages and incompatible hosts retain their ordinary handling. |
 | [x] | T06.02 | Console and private file traces work in all modes without altering operations. Tests and the guide cover logging, notices and fallback. |
+| [x] | T06.03 | Default log replacement, private permissions, invalid destinations and failure handling verified. Guide and help agree. |
 
 ## G07 · Audit the release candidate
 
