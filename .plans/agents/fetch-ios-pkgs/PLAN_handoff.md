@@ -61,4 +61,14 @@ Temporary builds used the source archives in Apple’s [Yosemite](https://github
 
 The final offline suite passed all 199 tests on Zsh 5.0.5 in 86.44 s during the second temporary shell build and on system Zsh 5.8 in 53.50 s. Focused checks passed on 5.0.8 (61 in 19.15 s), 5.3.1 (14 in 4.23 s) and 5.9.2 (14 in 5.39 s). All five passed syntax checks. Zsh 5.0.5 also completed a live metadata preview and selected the same product. The host OS and frameworks remained Big Sur across those shell versions.
 
-T05.03 follows the develop-only publication route. Verify the matching push run and any requested live preview by commit and branch. Keep the default branch untouched and record the hosted results separately from local evidence.
+## Dynamic discovery CI
+
+T05.03 passed at `67d1b3a071a5865731e8256a82eceb83b3c32cf2` on develop. The [automatic offline run](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53262876029) and [manual metadata run](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53262888884) each passed all 199 tests on all three native runners with no skips. Each used Zsh 5.9. Master remained at `75bb178`.
+
+| Native host | Offline pytest time | Manual pytest time |
+| --- | --- | --- |
+| Intel macOS 15.8.3 | 70.53 s | 52.86 s |
+| Apple Silicon macOS 15.8.3 | 31.57 s | 24.83 s |
+| Apple Silicon macOS 26.7.3 | 31.80 s | 30.09 s |
+
+All three manual previews found the native seed and seven public catalogs. Each selected `142-44118` and reported upgrades for CoreTypes, MobileDevice and AppleKIS. No package payloads, installations or service actions were requested. The subsequent documentation checkpoint records this evidence without changing the script, tests or workflow.

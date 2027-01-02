@@ -39,4 +39,4 @@
 | --- | --- | --- |
 | [x] | T05.01 | Dynamic Apple release discovery with optional native seed on both architectures, host fallbacks and explicit partial coverage diagnostics. |
 | [x] | T05.02 | Actual Mac eligibility is authoritative. Offline, older Zsh and live metadata checks verify fallback, incompatibility and install safety. |
-| [ ] | T05.03 | Documentation, review, develop-only publication and successful hosted CI on the published code. |
+| [x] | T05.03 | Documentation and review complete. Published `67d1b3a` on develop only. All six hosted jobs passed across the [offline and live metadata runs](PLAN_handoff.md#dynamic-discovery-ci). |

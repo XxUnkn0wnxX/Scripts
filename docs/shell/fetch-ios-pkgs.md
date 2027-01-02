@@ -46,7 +46,9 @@ These Apple catalog and package checks ran on an Intel Mac with Big Sur 11.7.11 
 | Simulated Intel High Sierra 10.13.6 | The selector chose `142-44118`, whose declared minimum is 10.13. |
 | Simulated Apple Silicon macOS 14.7 | The selector chose `142-44118` with AppleKIS. All three real packages passed separate verification on Big Sur. |
 
-The offline suite also passed natively on Intel macOS 15.8.3 and Apple Silicon macOS 15.8.3 and 26.7.3. Those runners tested host detection and fixture-based behavior. The legacy OS and Rosetta cases remain simulated. No run installed Apple packages, restarted mobile services or tested a connected device. The script cannot establish support for a specific iPhone or iOS release, install iOS itself, or guarantee that Apple still serves a usable set for every older Mac.
+On Intel macOS 15.8.3 and Apple Silicon macOS 15.8.3 and 26.7.3, the [offline CI run](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53262876029) passed all 199 tests per Mac. The [live metadata run](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53262888884) repeated those tests. Each Mac found a native seed, checked seven public catalogs and selected `142-44118` with AppleKIS. The three components were eligible for upgrade on those runners.
+
+Legacy OS and Rosetta cases remain simulated. No run installed Apple packages, restarted mobile services or tested a connected device. The script cannot establish support for a specific iPhone or iOS release, install iOS itself, or guarantee that Apple still serves a usable set for every older Mac.
 
 <details>
 <summary>🔎 Where the script looks and how it selects a package set</summary>
