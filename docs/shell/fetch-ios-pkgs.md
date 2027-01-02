@@ -4,10 +4,10 @@
 
 [← Back to the toolkit](../../README.md) · [Script](../../shell/fetch-ios-pkgs.zsh) · [Offline tests](../../tests/fetch_ios_pkgs/)
 
-Find the newest complete Apple device-support package set the script can verify for this Mac. Use it to repair an existing installation or upgrade older components. The script downloads directly from Apple over HTTPS and installs locally. It needs internet access, but no connected iPhone, seed file or running Software Update service.
+Find the newest complete Apple device-support package set the script can verify for this Mac. The script downloads directly from Apple over HTTPS and installs locally. Package discovery needs internet access. You can also restart device support offline with `--restart`. Neither action requires a connected iPhone, a seed file or a running Software Update service.
 
 > [!WARNING]
-> The default command installs system packages and attempts to restart `usbmuxd`. Wait for any active iPhone update, restore, sync or pairing to finish before running it.
+> The default command and `--restart` can interrupt device connections. Wait for any iPhone update, restore, sync or pairing to finish before running either.
 
 ## 🚀 Usage
 
@@ -17,30 +17,36 @@ Start with a preview from the repository root.
 /bin/zsh shell/fetch-ios-pkgs.zsh --dry-run
 ```
 
-Check the detected macOS version, hardware architecture, Apple product ID, URLs and proposed action for each component. Then choose one mode.
+Check the detected macOS version, hardware architecture, Apple product ID, URLs and proposed action for each component. If you only need to restart device support, skip the preview and run `/bin/zsh shell/fetch-ios-pkgs.zsh --restart`.
 
-| Command | Result |
+| Arguments | Result |
 | --- | --- |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh --dry-run` | Fetch catalog and package metadata and check installed versions. No package payloads or service actions. |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh --download-only` | Verify and save the complete set in `~/Downloads`, regardless of installed versions. No installation or service actions. |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh` | Check versions, verify and save the packages, install them in order, then attempt service recovery. |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh --help` | Show usage offline. `-h` also works. |
+| *(none)* | Check versions, verify and save the packages, install them in order, then attempt service recovery. |
+| `--dry-run` | Fetch catalog and package metadata and check installed versions. No package payloads or service actions. |
+| `--download-only` | Verify and save the complete set in `~/Downloads`, regardless of installed versions. No installation or service actions. |
+| `--restart` | Restart only `usbmuxd` offline. Skip catalogs, receipts, downloads and installation. Return a nonzero exit status if recovery cannot be confirmed. |
+| `--help` or `-h` | Show usage offline. |
+| `--debug` | Add discovery and service recovery diagnostics to the console. The selected mode still applies, including normal installation when no other mode is given. |
+| `--debug FILE` | Also save diagnostics to a new `.log` or `.txt` file. Use a filename that does not already exist. |
 
-Only the default mode can request administrator access. Password entry in Terminal is invisible. **Equal versions reinstall and older versions upgrade.** If an installed component is newer or its version cannot be compared safely, the script blocks the entire installation. A blocked preview returns a failure status and explains why.
+Choose at most one of `--dry-run`, `--download-only` and `--restart`. You can add `--debug` once to any mode. Installation and service recovery share a lock and can request administrator access. Password entry in Terminal is invisible.
 
-Add `--debug` to trace discovery in Terminal. Supply a new `.log` or `.txt` filename immediately after it to save a copy. **`--debug` alone still installs and attempts a service restart.** Use `--dry-run` for a safe preview.
+**Equal versions reinstall and older versions upgrade.** If an installed component is newer or its version cannot be compared safely, the script blocks the entire installation. A blocked preview returns a failure status and explains why.
+
+**`--debug` alone still installs and attempts service recovery.** Use `--dry-run --debug` for a safe preview. Use `--restart --debug` to see service recovery diagnostics without fetching catalogs or packages.
 
 <details>
 <summary>🔍 Trace discovery and understand maintenance notices</summary>
 
 | Command | What happens |
 | --- | --- |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh --dry-run --debug` | Preview with a console trace. |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh --debug discovery.log --dry-run` | Preview and save the trace to `discovery.log`. |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh --download-only --debug "device support.txt"` | Download and verify packages, then leave them uninstalled. Save the discovery trace to the quoted filename. |
-| `/bin/zsh shell/fetch-ios-pkgs.zsh --debug install.log` | **Run the normal installation** and save the discovery trace. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --dry-run --debug` | Preview with console diagnostics. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --debug discovery.log --dry-run` | Preview and save diagnostics to `discovery.log`. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --download-only --debug "device support.txt"` | Download and verify packages, then leave them uninstalled. Save diagnostics to the quoted filename. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --restart --debug recovery.log` | Restart only `usbmuxd` and save service recovery diagnostics. |
+| `/bin/zsh shell/fetch-ios-pkgs.zsh --debug install.log` | **Run the normal installation** and save diagnostics. |
 
-The trace goes to standard error. It shows the target OS and hardware, seed locations and field names, public release families, catalog requests, candidate order, distribution and package metadata requests, and the selection or rejection reasons. The file contains discovery diagnostics only. It omits URL queries and fragments from request traces, raw manifests, passwords and installer output. Review paths and product details before sharing.
+Diagnostics go to standard error. Discovery traces show the target OS and hardware, seed locations and field names, public release families, catalog requests, candidate order, distribution and package metadata requests, and selection or rejection reasons. Restart traces show service observations and recovery decisions. The log omits URL queries and fragments from request traces, raw manifests, passwords and installer output. Review paths and product details before sharing.
 
 During installation, Terminal shows the installer's verbose output (`-verboseR`) whether or not you use `--debug`.
 
@@ -127,7 +133,17 @@ If an installer fails, later installs and service recovery stop. Earlier success
 - **Verification failed** — Check network access, free space and macOS certificate trust. Allow space for the downloads, temporary extraction and final copies. No installation starts after a failed check.
 - **Lock already exists** — Check for another run before retrying. An interrupted run can leave `~/Downloads/.fetch-ios-pkgs.lock` or `/private/tmp/.fetch-ios-pkgs.install.lock`. Leave a lock alone while another run may still be active.
 - **Interrupted save** — A power loss or forced kill can stop cleanup. If recovery fails or another program replaces a file, leave the packages unopened. Once you confirm the script has stopped, preserve the hidden Downloads lock folder, including any `save.*/previous/` backups, by moving it aside. Resolve any stale install lock, then run `--download-only` again for a complete verified set.
-- **Device still missing** — After successful installation the script attempts to restart only `usbmuxd` and checks for replacement process IDs. A recovery warning leaves the successful installer result intact. Finder and iTunes may still need to rediscover the device. Unlock it and reconnect the cable once it is safe to do so.
+- **Restart not confirmed** — `--restart` reports failure and returns a nonzero status unless it observes a replacement `usbmuxd` process. After a normal install, the same recovery failure is a warning and the successful installation result remains successful. Finder and iTunes may still need to rediscover the device. Unlock and reconnect the cable once it is safe to do so.
+
+Both restart paths target only `com.apple.usbmuxd`. The script checks the local `launchctl` commands and reads the system job table with administrator privileges. It stops if it cannot verify the job state or macOS denies a request.
+
+| Observed state | Recovery |
+| --- | --- |
+| Running | Request `SIGTERM` through `launchctl kill` and wait up to 10 seconds for launchd to report a different PID. |
+| Registered but idle | Request `launchctl kickstart` without forcing termination and check for a running PID. |
+| Unregistered | On macOS 10.x only, try loading the Apple service plist after checking the path, ownership, permissions and label. Confirm the result with launchd. |
+
+On macOS 10.x, `stop` and `start` are fallbacks when the corresponding newer commands are unavailable. Recovery never requests `kickstart -k`, `SIGKILL` or `unload`. It leaves Finder, iTunes and other device services alone.
 
 </details>
 
@@ -146,9 +162,9 @@ The tests use `/bin/zsh` by default. To try another installed Zsh, set `FETCH_IO
 FETCH_IOS_PKGS_ZSH=/usr/local/bin/zsh python3 -m pytest -q tests/fetch_ios_pkgs
 ```
 
-Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Diagnostic tests cover maintenance notices, console and file traces in all three modes, private file creation and failed writes.
+Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Diagnostic tests cover maintenance notices, console and file traces across package, restart-only, and debug modes, private file creation and failed writes.
 
-Save tests interrupt a three-package update, truncate a staged copy, fail a rename and replace a file during rollback. They check that prior files survive and recovery preserves unrelated changes. Other checks simulate Rosetta detection, transfer failures, package trust failures, installer results and daemon recovery. The suite makes no live Apple requests or service changes. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
+Save tests interrupt a three-package update, truncate a staged copy, fail a rename and replace a file during rollback. They check that prior files survive and recovery preserves unrelated changes. Other checks simulate Rosetta detection, transfer failures, package trust failures, installer results and `launchctl` service observations and actions. The suite makes no live Apple requests or service restarts. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
 
 </details>
 

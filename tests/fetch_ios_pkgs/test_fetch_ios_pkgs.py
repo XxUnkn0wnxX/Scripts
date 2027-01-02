@@ -59,8 +59,6 @@ curl() {{ return 97; }}
 sudo() {{ return 98; }}
 install_lock_path() {{ print -r -- "$TMPDIR/installation.lock"; }}
 receipt_database() {{ return 97; }}
-usbmuxd_read_pids() {{ return 96; }}
-usbmuxd_signal() {{ return 96; }}
 usbmuxd_launchctl() {{ return 96; }}
 set +e
 {body}
@@ -513,118 +511,94 @@ def _trace_lines(trace: Path) -> list[str]:
     return trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
 
 
-def _restart_body(
+def _run_restart(
     tmp_path: Path,
-    trace: Path,
+    states: tuple[str, ...],
     *,
-    initial_pids: str,
-    scenario: str,
-) -> str:
-    state = tmp_path / f"{scenario}.state"
-    sleep_count = tmp_path / f"{scenario}.sleep"
-    state.write_text(initial_pids, encoding="utf-8")
-    sleep_count.write_text("", encoding="utf-8")
-    return f"""
+    version: str = "15.0",
+    arch: str = "arm64",
+    verbs: str = "kill kickstart",
+    args: tuple[str, ...] = ("--restart",),
+    fail: str = "",
+    plist: str = "absent",
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Exercise the actual CLI and job parser with no live launchctl or package calls."""
+    trace = tmp_path / "service.trace"
+    # The snapshot command runs in a pipeline. Keep its cursor outside the child shell.
+    (tmp_path / "cursor").write_text("0")
+    setup = f"""
 TRACE={_shell_quote(trace)}
-STATE={_shell_quote(state)}
-SLEEP_COUNT={_shell_quote(sleep_count)}
-SCENARIO={_shell_quote(scenario)}
-
-usbmuxd_read_pids() {{
-  local value
-  value="$(<"$STATE")"
-  if [[ "$value" == ERROR:* ]]; then
-    return "${{value#ERROR:}}"
-  fi
-  if [[ -z "$value" || "$value" == NONE ]]; then
-    return 1
-  fi
-  print -r -- "$value"
-}}
-
-usbmuxd_sleep() {{
-  local count
-  print -r -- "sleep|$1" >> "$TRACE"
-  count="$(wc -l < "$SLEEP_COUNT")"
-  (( count += 1 ))
-  print -r -- "$count" >> "$SLEEP_COUNT"
-  if [[ "$SCENARIO" == delayed && "$count" -ge 2 ]]; then
-    print -r -- 456 > "$STATE"
-  elif [[ "$SCENARIO" == observer-mid && "$count" -eq 1 ]]; then
-    print -r -- ERROR:2 > "$STATE"
-  fi
-}}
-
-usbmuxd_signal() {{
-  local signal="$1"
-  shift
-  print -r -- "signal|$signal|$*" >> "$TRACE"
-  if [[ "$SCENARIO" == signal-error ]]; then
-    return 77
-  fi
-  if [[ "$SCENARIO" == term-fast && "$signal" == TERM ]]; then
-    print -r -- 456 > "$STATE"
-  elif [[ "$SCENARIO" == kick-success && "$signal" == TERM ]]; then
-    :
-  elif [[ "$SCENARIO" == delayed && "$signal" == TERM ]]; then
-    print -r -- NONE > "$STATE"
-  elif [[ "$SCENARIO" == partial-force && "$signal" == TERM ]]; then
-    print -r -- 123 > "$STATE"
-    print -r -- 124 >> "$STATE"
-  elif [[ "$SCENARIO" == partial-force && "$signal" == KILL ]]; then
-    print -r -- 456 > "$STATE"
-  elif [[ "$SCENARIO" == partial-fail && "$signal" == TERM ]]; then
-    print -r -- 124 > "$STATE"
-    print -r -- 456 >> "$STATE"
-  elif [[ "$SCENARIO" == partial-fail && "$signal" == KILL ]]; then
-    print -r -- 124 > "$STATE"
-    print -r -- 456 >> "$STATE"
-  elif [[ "$SCENARIO" == kick-force && "$signal" == KILL ]]; then
-    print -r -- 456 > "$STATE"
-  fi
-}}
-
-usbmuxd_launchctl() {{
-  print -r -- "launchctl|$*" >> "$TRACE"
-  if [[ "$1" == kickstart ]]; then
-    case "$SCENARIO" in
-      no-pid-start) print -r -- 456 > "$STATE" ;;
-      kick-success) print -r -- 456 > "$STATE" ;;
-      partial-force)
-        print -r -- 124 > "$STATE"
-        print -r -- 456 >> "$STATE"
-        ;;
-      partial-fail) : ;;
-      fallback-success|apple-fallback-success) return 1 ;;
-      *) : ;;
-    esac
-  elif [[ "$1" == load && "$SCENARIO" == *fallback-success ]]; then
-    print -r -- 456 > "$STATE"
-  fi
-}}
-
-usbmuxd_plist_exists() {{
+STATES=({' '.join(_shell_quote(state) for state in states)})
+VERBS={_shell_quote(verbs)}
+FAIL={_shell_quote(fail)}
+PLIST={_shell_quote(plist)}
+get_kernel_name() {{ print -r -- Darwin; }}
+get_macos_name() {{ print -r -- 'Mac OS X'; }}
+get_macos_version() {{ print -r -- {_shell_quote(version)}; }}
+get_hardware_architecture() {{ print -r -- {_shell_quote(arch)}; }}
+"""
+    mocks = r'''
+for cmd in get_catalog_url get_public_catalog_keys fetch_apple_file check_installed \
+           receipt_database install_pkg curl sudo; do
+  functions[$cmd]='print -r -- "unexpected|$0" >> "$TRACE"; return 98'
+done
+usbmuxd_has_command() {
+  print -r -- "probe|$1" >> "$TRACE"
+  [[ " $VERBS " == *" $1 "* ]]
+}
+usbmuxd_sleep() { print -r -- "sleep|$1" >> "$TRACE"; }
+usbmuxd_plist_status() {
   print -r -- "plist|$1" >> "$TRACE"
-  case "$SCENARIO:$1" in
-    fallback-success:/Library/Apple/System/*) return 1 ;;
-    fallback-success:/System/Library/*) return 0 ;;
-    apple-fallback-success:*) return 0 ;;
-    permanent:/Library/Apple/System/*) return 0 ;;
-    missing-plist:*) return 1 ;;
+  case "$PLIST:$1" in
+    untrusted:*) return 2 ;;
+    both:*|old:/System/Library/*) return 0 ;;
     *) return 1 ;;
   esac
-}}
+}
+usbmuxd_launchctl() {
+  [[ -d "$TMPDIR/installation.lock" ]] || { print -r -- 'unlocked' >> "$TRACE"; return 99; }
+  print -r -- "command|${LAUNCHCTL_CMD[*]}|$*" >> "$TRACE"
+  if [[ "$1" != list ]]; then
+    print -r -- "change|$*" >> "$TRACE"
+    [[ "$FAIL" != "$1" ]]
+    return $?
+  fi
+  local i="$(<cursor)" state
+  (( i += 1 ))
+  print -r -- "$i" > cursor
+  state="${STATES[$i]:-$STATES[-1]}"
+  [[ "$state" != bad-header ]] || { print -r -- 'unrecognized output'; return 0; }
+  print -r -- 'PID Status Label'
+  [[ "$state" != empty ]] || return 0
+  print -r -- '987 0 com.apple.usbmuxd.other'
+  print -r -- '- 0 example with spaces'
+  case "$state" in
+    missing) return 0 ;;
+    error) print -r -- '456 0 com.apple.usbmuxd'; return 1 ;;
+    truncated) print -r -- '-15 com.apple.usbmuxd'; return 0 ;;
+    bad-status) print -r -- '123 bogus com.apple.usbmuxd'; return 0 ;;
+    malformed) print -r -- 'incomplete'; return 0 ;;
+    duplicate) print -r -- '123 0 com.apple.usbmuxd'; state=456 ;;
+  esac
+  print -r -- "$state -15 com.apple.usbmuxd"
+}
+'''
+    result = _run_zsh(
+        setup + mocks + "fetch_ios_pkgs_main " + " ".join(_shell_quote(arg) for arg in args),
+        cwd=tmp_path,
+    )
+    lines = _trace_lines(trace)
+    assert not any(line.startswith(("unexpected|", "unlocked")) for line in lines)
+    assert not (tmp_path / "home/Downloads").exists()
+    assert not any(line.startswith(("change|unload", "change|bootout")) or
+                   "-k" in line or "SIGKILL" in line for line in lines)
+    assert "Checking Apple software catalogs" not in result.stdout
+    assert not (tmp_path / "tmp/installation.lock").exists()
+    return result, lines
 
-set -euo pipefail
-if restart_mobile_services; then
-  result_code=0
-else
-  result_code=$?
-fi
-print -r -- "status|$result_code"
-exit "$result_code"
-"""
 
+def _service_changes(lines: list[str]) -> list[str]:
+    return [line.split("|", 1)[1] for line in lines if line.startswith("change|")]
 
 def test_source_is_side_effect_free_and_exposes_public_functions(tmp_path: Path):
     home = tmp_path / "home"
@@ -738,6 +712,7 @@ def test_executable_help_smoke_does_not_fetch_or_create_downloads(tmp_path: Path
     )
     assert result.returncode == 0, result.stderr
     assert "Usage:" in result.stdout
+    assert "--restart        Restart usbmuxd only" in result.stdout
     assert not (home / "Downloads").exists()
 
 
@@ -758,7 +733,10 @@ def test_executable_invalid_arguments_return_usage_status_without_side_effects(t
     assert not (home / "Downloads").exists()
 
 
-@pytest.mark.parametrize("args", (("--unknown",), ("--dry-run", "--download-only")))
+@pytest.mark.parametrize("args", (
+    ("--unknown",), ("--dry-run", "--download-only"), ("--restart", "--restart"),
+    ("--dry-run", "--restart"), ("--restart", "--download-only"),
+))
 def test_invalid_cli_arguments_fail_before_network_or_directories(tmp_path: Path, args: tuple[str, ...]):
     home = tmp_path / "home"
     home.mkdir()
@@ -2119,15 +2097,6 @@ def test_installer_failure_stops_before_service_restart(tmp_path: Path):
     assert (home / "Downloads/MobileDeviceOnDemandPackage.pkg").is_file()
 
 
-def _run_restart(tmp_path: Path, *, initial_pids: str, scenario: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    trace = tmp_path / f"{scenario}.trace"
-    result = _run_zsh(
-        _restart_body(tmp_path, trace, initial_pids=initial_pids, scenario=scenario),
-        cwd=tmp_path,
-    )
-    return result, _trace_lines(trace)
-
-
 @pytest.mark.parametrize(
     "sysctl_result, sysctl_status, translation_result, translation_status, uname_result, expected",
     (
@@ -2248,131 +2217,220 @@ done
     ]
 
 
-def test_restart_term_replacement_succeeds_without_fallback(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="term-fast")
+@pytest.mark.parametrize(
+    "version,arch",
+    (("10.10.5", "x86_64"), ("11.7.11", "x86_64"), ("14.3", "arm64"),
+     ("14.4", "x86_64"), ("15.8", "arm64"), ("26.1", "arm64"), ("38.0", "arm64")),
+)
+def test_restart_requests_graceful_replacement_by_system_label(tmp_path: Path, version: str, arch: str):
+    result, lines = _run_restart(tmp_path, ("123", "123", "456"), version=version, arch=arch)
     assert result.returncode == 0, result.stderr
-    assert "usbmuxd RESTARTED with PID(s): 456" in result.stdout
-    assert "signal|TERM|123" in lines
-    assert not any(line.startswith(("launchctl|", "signal|KILL|", "plist|")) for line in lines)
-
-
-def test_restart_waits_for_delayed_respawn_before_fallback(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="delayed")
-    assert result.returncode == 0, result.stderr
-    assert "usbmuxd RESTARTED with PID(s): 456" in result.stdout
-    assert sum(line.startswith("sleep|") for line in lines) >= 2
-    assert not any(line.startswith("launchctl|") for line in lines)
-
-
-def test_restart_unchanged_term_uses_kickstart_k_and_verifies_replacement(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="kick-force")
-    assert result.returncode == 0, result.stderr
-    assert "usbmuxd RESTARTED with PID(s): 456" in result.stdout
-    assert "signal|TERM|123" in lines
-    assert "launchctl|kickstart -k system/com.apple.usbmuxd" in lines
-    assert "signal|KILL|123" in lines
-
-
-def test_restart_kickstart_replacement_succeeds_without_force_kill(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="kick-success")
-    assert result.returncode == 0, result.stderr
-    assert "launchctl|kickstart -k system/com.apple.usbmuxd" in lines
-    assert not any(line.startswith("signal|KILL|") for line in lines)
-    assert "usbmuxd RESTARTED with PID(s): 456" in result.stdout
-
-
-def test_restart_force_fallback_targets_only_original_pids_after_partial_replacement(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123\n124", scenario="partial-force")
-    assert result.returncode == 0, result.stderr
-    assert "usbmuxd RESTARTED with PID(s): 456" in result.stdout
-    assert "signal|TERM|123 124" in lines
-    assert "signal|KILL|124" in lines
-    assert not any(line == "signal|KILL|124 456" for line in lines)
-
-
-def test_restart_rejects_partial_original_pid_survival(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123\n124", scenario="partial-fail")
-    assert result.returncode != 0
-    assert "Could not confirm usbmuxd restarted." in result.stdout
-    assert "signal|KILL|124" in lines
-    assert not any("RESTARTED" in line or "STARTED" in line for line in result.stdout.splitlines())
-
-
-def test_restart_permanently_unchanged_daemon_runs_all_fallbacks_and_fails_closed(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="permanent")
-    assert result.returncode != 0
-    assert "Could not confirm usbmuxd restarted." in result.stdout
-    assert "launchctl|kickstart -k system/com.apple.usbmuxd" in lines
-    assert "signal|KILL|123" in lines
-    assert any(line.startswith("launchctl|unload /Library/Apple/System/") for line in lines)
-    assert any(line.startswith("launchctl|load /Library/Apple/System/") for line in lines)
-    assert not any("RESTARTED" in line or "STARTED" in line for line in result.stdout.splitlines())
-
-
-@pytest.mark.parametrize("scenario, expected_status", (("no-pid-start", 0), ("no-pid-fail", 1)))
-def test_restart_handles_no_initial_daemon_without_signalling(tmp_path: Path, scenario: str, expected_status: int):
-    result, lines = _run_restart(tmp_path, initial_pids="NONE", scenario=scenario)
-    assert (result.returncode == 0) is (expected_status == 0)
-    assert not any(line.startswith("signal|") for line in lines)
-    if expected_status == 0:
-        assert "usbmuxd STARTED with PID(s): 456" in result.stdout
+    assert _service_changes(lines) == ["kill SIGTERM system/com.apple.usbmuxd"]
+    assert "usbmuxd RESTARTED with PID: 456" in result.stdout
+    assert "No packages will be downloaded or installed" in result.stdout
+    assert "[debug]" not in result.stderr and not any(s.startswith("plist|") for s in lines)
+    calls = [line for line in lines if line.startswith("command|")]
+    if os.geteuid() == 0:
+        assert all(line.startswith("command|/bin/launchctl|") for line in calls)
     else:
-        assert "Could not confirm usbmuxd restarted." in result.stdout
+        assert "Password is invisible as you type." in result.stdout
+        assert calls[0] == "command|sudo /bin/launchctl|list"
+        assert all(line.startswith("command|sudo -n /bin/launchctl|") for line in calls[1:])
 
 
-def test_restart_uses_older_system_plist_when_updated_plist_is_absent(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="fallback-success")
+def test_restart_checks_installed_command_help_without_contacting_service(tmp_path: Path):
+    result = _run_zsh("""
+# Only the unprivileged local help text is read here. No service target is supplied.
+usbmuxd_has_command kickstart && usbmuxd_has_command kill || exit 1
+usbmuxd_has_command no-such-command && exit 2
+exit 0
+""", cwd=tmp_path)
     assert result.returncode == 0, result.stderr
-    assert any(line.startswith("plist|/System/Library/") for line in lines)
-    assert not any(line.startswith("launchctl|unload /Library/Apple/System/") for line in lines)
-    assert any(line.startswith("launchctl|unload /System/Library/") for line in lines)
-    assert "launchctl kickstart -k failed" in result.stderr
-    assert "usbmuxd RESTARTED with PID(s): 456" in result.stdout
 
 
-def test_restart_prefers_updated_apple_plist_when_both_locations_exist(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="apple-fallback-success")
+def test_restart_waits_for_delayed_replacement_without_stopping_twice(tmp_path: Path):
+    result, lines = _run_restart(tmp_path, ("123", "123", "123", "-", "456"))
     assert result.returncode == 0, result.stderr
-    assert any(line.startswith("launchctl|unload /Library/Apple/System/") for line in lines)
-    assert not any(line.startswith("plist|/System/Library/") for line in lines)
-    assert not any(line.startswith("launchctl|unload /System/Library/") for line in lines)
-    assert "usbmuxd RESTARTED with PID(s): 456" in result.stdout
+    assert lines.count("sleep|1") == 2
+    assert _service_changes(lines) == ["kill SIGTERM system/com.apple.usbmuxd"]
 
 
-def test_restart_missing_legacy_plists_reports_failure(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="missing-plist")
-    assert result.returncode != 0
-    assert "No legacy usbmuxd launchd plist was found." in result.stdout
-    assert not any(line.startswith("launchctl|unload") for line in lines)
+def test_restart_does_not_stop_a_replacement_seen_after_authorization(tmp_path: Path):
+    result, lines = _run_restart(tmp_path, ("123", "456"))
+    assert result.returncode == 0 and "RESTARTED with PID: 456" in result.stdout
+    assert _service_changes(lines) == []
 
 
-def test_restart_observation_error_is_not_treated_as_absence(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="ERROR:2", scenario="observation-error")
-    assert result.returncode != 0
-    assert "Could not inspect the usbmuxd process list" in result.stderr
-    assert not any(line.startswith(("signal|", "launchctl|")) for line in lines)
+@pytest.mark.parametrize("args", (("--restart", "--debug"), ("--debug", "service log.txt", "--restart")))
+def test_restart_starts_idle_job_and_traces_only_recovery(tmp_path: Path, args: tuple[str, ...]):
+    result, lines = _run_restart(tmp_path, ("-", "-", "456"), args=args)
+    assert result.returncode == 0 and "STARTED with PID: 456" in result.stdout
+    assert _service_changes(lines) == ["kickstart system/com.apple.usbmuxd"]
+    assert "[debug] Requesting launchctl kickstart system/com.apple.usbmuxd" in result.stderr
+    assert "Confirmed usbmuxd PID 456" in result.stderr and "987" not in result.stderr
+    assert "catalog" not in result.stderr.lower() and "[debug]" not in result.stdout
+    log = tmp_path / "service log.txt"
+    if len(args) == 3:
+        assert log.stat().st_mode & 0o777 == 0o600
+        assert log.read_text().splitlines() == [s for s in result.stderr.splitlines() if s.startswith("[debug]")]
+    else:
+        assert not log.exists()
 
 
-def test_restart_mid_recovery_observation_error_stops_before_fallback(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="observer-mid")
-    assert result.returncode != 0
-    assert "Could not inspect the usbmuxd process list" in result.stderr
-    assert not any(line.startswith("launchctl|") for line in lines)
+def test_restart_stopped_job_gets_nonforcing_start_only_after_grace_period(tmp_path: Path):
+    result, lines = _run_restart(tmp_path, ("123", "123") + ("-",) * 11 + ("456",))
+    assert result.returncode == 0 and "RESTARTED with PID: 456" in result.stdout
+    assert lines.count("sleep|1") == 10
+    assert _service_changes(lines) == ["kill SIGTERM system/com.apple.usbmuxd", "kickstart system/com.apple.usbmuxd"]
 
 
-def test_restart_rejects_pid_zero_as_an_invalid_observation(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="0", scenario="pid-zero")
-    assert result.returncode != 0
-    assert "invalid PID '0'" in result.stderr
-    assert not any(line.startswith(("signal|", "launchctl|")) for line in lines)
+def test_restart_legacy_uses_supported_stop_and_start_by_label(tmp_path: Path):
+    result, lines = _run_restart(
+        tmp_path, ("123", "123") + ("-",) * 11 + ("456",),
+        version="10.10.5", arch="x86_64", verbs="stop start load",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _service_changes(lines) == ["stop com.apple.usbmuxd", "start com.apple.usbmuxd"]
 
 
-def test_restart_signal_permission_failure_does_not_claim_success(tmp_path: Path):
-    result, lines = _run_restart(tmp_path, initial_pids="123", scenario="signal-error")
-    assert result.returncode != 0
-    assert "TERM could not be sent" in result.stderr
-    assert "Force-kill could not be sent" in result.stderr
-    assert not any("RESTARTED" in line or "STARTED" in line for line in result.stdout.splitlines())
+@pytest.mark.parametrize("plist,base", (("old", "/System"), ("both", "/Library/Apple/System")))
+def test_restart_legacy_loads_only_a_missing_job_from_trusted_plist(tmp_path: Path, plist: str, base: str):
+    result, lines = _run_restart(
+        tmp_path, ("missing", "missing", "-", "456"),
+        version="10.11.6", arch="x86_64", verbs="start stop load", plist=plist,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _service_changes(lines) == [
+        f"load {base}/Library/LaunchDaemons/com.apple.usbmuxd.plist", "start com.apple.usbmuxd",
+    ]
+    assert lines.count("plist|/System/Library/LaunchDaemons/com.apple.usbmuxd.plist") == (plist == "old")
+
+
+@pytest.mark.parametrize("plist", ("untrusted", "absent"))
+def test_restart_legacy_refuses_untrusted_or_absent_configuration(tmp_path: Path, plist: str):
+    result, lines = _run_restart(
+        tmp_path, ("missing",), version="10.15.7", arch="x86_64", verbs="start stop load", plist=plist,
+    )
+    assert result.returncode == 1 and "No trusted Apple" in result.stderr
+    assert _service_changes(lines) == []
+    if plist == "untrusted":
+        assert not any(line.startswith("plist|/System/") for line in lines)
+
+
+def test_restart_legacy_rechecks_registration_and_verifies_load_result(tmp_path: Path):
+    result, lines = _run_restart(
+        tmp_path, ("missing", "456"), version="10.10.5", arch="x86_64", verbs="start load", plist="both",
+    )
+    assert result.returncode == 0 and _service_changes(lines) == []
+    second = tmp_path / "still-missing"
+    second.mkdir()
+    result, lines = _run_restart(
+        second, ("missing",), version="10.10.5", arch="x86_64", verbs="start load", plist="both",
+    )
+    assert result.returncode == 1 and "Could not confirm" in result.stderr
+    assert _service_changes(lines) == ["load /Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist"]
+
+
+def test_restart_rejects_unsafe_plist_paths_before_loading(tmp_path: Path):
+    config = tmp_path / "other.plist"
+    config.write_bytes(plistlib.dumps({"Label": "com.example.unrelated"}))
+    (tmp_path / "alias").symlink_to(config)
+    result = _run_zsh("""
+usbmux_label=com.apple.usbmuxd
+for item in other.plist alias . absent; do
+  usbmuxd_plist_status "$item"
+  print -r -- "$item|$?"
+done
+""", cwd=tmp_path)
+    assert result.stdout.splitlines() == ["other.plist|2", "alias|2", ".|2", "absent|1"]
+
+
+@pytest.mark.parametrize("state", (
+    "0", "1", "oops", "error", "duplicate", "empty", "bad-header", "truncated", "bad-status", "malformed",
+))
+def test_restart_failed_or_ambiguous_observation_is_never_absence(tmp_path: Path, state: str):
+    result, lines = _run_restart(
+        tmp_path, (state,), version="10.12.6", arch="x86_64", verbs="kill kickstart load", plist="both",
+    )
+    assert result.returncode == 1 and "Could not verify" in result.stderr
+    assert _service_changes(lines) == [] and not any(line.startswith("plist|") for line in lines)
+
+
+@pytest.mark.parametrize("states,actions", (
+    (("123", "error"), []),
+    (("123", "123", "-", "error"), ["kill SIGTERM system/com.apple.usbmuxd"]),
+    (("123",), ["kill SIGTERM system/com.apple.usbmuxd"]),
+    (("-",), ["kickstart system/com.apple.usbmuxd"]),
+    (("missing",), []),
+))
+def test_restart_does_not_claim_success_or_escalate_after_failure(
+    tmp_path: Path, states: tuple[str, ...], actions: list[str],
+):
+    result, lines = _run_restart(tmp_path, states, verbs="kill kickstart stop start load", plist="both")
+    assert result.returncode == 1
+    assert "RESTARTED" not in result.stdout and "STARTED" not in result.stdout
+    assert _service_changes(lines) == actions and not any(line.startswith("plist|") for line in lines)
+
+
+@pytest.mark.parametrize("verbs", ("start stop load", "kill", "kickstart", ""))
+def test_restart_modern_host_refuses_unsupported_commands_before_stopping(tmp_path: Path, verbs: str):
+    result, lines = _run_restart(tmp_path, ("123",), verbs=verbs)
+    assert result.returncode == 1 and "Leaving usbmuxd unchanged" in result.stderr
+    assert _service_changes(lines) == []
+
+
+@pytest.mark.parametrize("state,verb", (("123", "kill"), ("-", "kickstart")))
+def test_restart_denial_never_triggers_a_forceful_fallback(tmp_path: Path, state: str, verb: str):
+    result, lines = _run_restart(tmp_path, (state,), verbs="kill kickstart load", fail=verb)
+    assert result.returncode == 1 and "No further service changes" in result.stderr
+    assert len(_service_changes(lines)) == 1 and not any(line.startswith("sleep|") for line in lines)
+
+
+def test_restart_respects_existing_install_lock_and_never_removes_it(tmp_path: Path):
+    lock = tmp_path / "tmp/installation.lock"
+    lock.mkdir(parents=True)
+    result = _run_zsh('usbmuxd_launchctl() { print touched; }; fetch_ios_pkgs_main --restart', cwd=tmp_path)
+    assert result.returncode == 1 and "another installation or restart" in result.stderr
+    assert "touched" not in result.stdout and lock.is_dir()
+    assert not (tmp_path / "home/Downloads").exists()
+
+
+@pytest.mark.parametrize("version,arch", (("10.9.5", "x86_64"), ("10.15", "arm64"), ("15.0", "unknown")))
+def test_restart_refuses_unsupported_host_before_privileged_access(tmp_path: Path, version: str, arch: str):
+    result, lines = _run_restart(tmp_path, ("123",), version=version, arch=arch)
+    assert result.returncode == 1 and not lines
+
+
+def test_restart_after_install_uses_same_recovery_and_holds_lock(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "postinstall.trace"
+    mocks = r"""
+functions[restart_mobile_services]=$functions[saved_restart]
+usbmuxd_has_command() { [[ "$1" == (kill|kickstart) ]]; }
+usbmuxd_launchctl() {
+  [[ -d "$TMPDIR/installation.lock" ]] || return 99
+  if [[ "$1" == list ]]; then
+    print -r -- 'PID Status Label'
+    local pid=123
+    [[ ! -f "$TMPDIR/changed" ]] || pid=456
+    print -r -- "$pid 0 com.apple.usbmuxd"
+  else
+    print -r -- "change|$*" >> "$TRACE"
+    print -r -- yes > "$TMPDIR/changed"
+  fi
+}
+usbmuxd_sleep() { return 1; }
+"""
+    body = "functions[saved_restart]=$functions[restart_mobile_services]\n" + _main_body(
+        fixture, trace, ("--debug", "install.log"), extra_mocks=mocks,
+    )
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0 and "RESTARTED with PID: 456" in result.stdout, result.stderr
+    lines = _trace_lines(trace)
+    assert lines[-2].startswith("install|") and lines[-1] == "change|kill SIGTERM system/com.apple.usbmuxd"
+    log = (tmp_path / "install.log").read_text()
+    assert "Checking usbmuxd on macOS 11.7.11" in log and "Confirmed usbmuxd PID 456" in log
+    assert not (tmp_path / "tmp/installation.lock").exists()
 
 
 def test_normal_mode_service_warning_is_nonfatal_and_reconnect_advice_is_explicit(tmp_path: Path):

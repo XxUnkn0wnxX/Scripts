@@ -55,3 +55,11 @@
 | [x] | T07.01 | The staging finding is closed. Offline tests cover the verified installer paths, Downloads copies, cleanup and verbose output. The live metadata preview passed. |
 | [x] | T07.02 | Independent review passed. The scoped changes, guide, develop-only workflow guards and fast-forward ancestry were checked. Promotion remains conditional on exact-commit CI. |
 | [x] | T07.03 | Copy checks, interruption handling and rollback protect the Downloads set. Tests and docs cover incomplete recovery. Independent review and local validation passed. |
+
+## G08 · Restart device support independently
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T08.01 | Service-only mode shares recovery and locking, bypasses packages and returns a meaningful result. Default install semantics remain intact. |
+| [x] | T08.02 | Host and capability selection, safe fallback, verification and debug behavior covered in fixtures and the guide. |
+| [x] | T08.03 | Candidate reviewed and verified locally. Promotion requires a final independent audit and matching green CI on develop. |

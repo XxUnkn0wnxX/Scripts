@@ -100,3 +100,13 @@ The script now byte-compares every staged copy and preserves earlier files befor
 Review caught a directory replacement race and a signal sent only to the launcher. Publication and restoration now use exact-path renames. The launcher handles cancellation in its own process and completes cleanup before exiting. Independent review accepted both fixes. All 16 focused cases passed on Zsh 5.0.5, 5.3.1 and 5.9.2 on Intel Big Sur. A new metadata-only preview again checked nine catalogs and selected `142-44118` without AppleKIS.
 
 All 232 tests passed on system Zsh 5.8 in 76.99 s. The slowest case took 1.32 s and exercised a real filesystem conflict. The release gate requires one more audit of the committed revision and fresh CI before promotion. Verify the remote result and report it without a follow-up change to the tested tree.
+
+## Service-only recovery
+
+Both remote branches reached `b434872` after independent review, [offline CI](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53266301302) and [verified downloads](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53266312193). G08 starts there on develop. The user requested a standalone restart and host-aware recovery with another audit before promotion. The parent owns the script and integration. Simulate all service operations, privileges and process observations in the suite. Never operate a live device or daemon during verification. The existing 16 restart tests passed in 4.05 s on system Zsh before editing.
+
+Both entry points call the same `restart_mobile_services` function under the shared installation lock. Standalone recovery bypasses all package work. The system job label replaces process-name signalling. Recovery probes supported commands, requests a graceful stop for a running job, checks for a changed PID and can start an idle job. Only macOS 10.x can try legacy stop, start or a verified plist load. Privilege denial and malformed job listings stop recovery. No path requests a forced kill or unload.
+
+Review identified ambiguous launchctl output that could have triggered a legacy load. The corrected parser rejects truncated rows, invalid statuses, duplicate targets and incomplete tables. The independent reviewer accepted the correction. The help text and guide table agree on all arguments.
+
+On Intel Big Sur, 265 tests passed on Zsh 5.8 in 79.38 s. The same 54 focused checks passed on Zsh 5.0.5, 5.3.1 and 5.9.2. The command capability test reads local help only. All service observations and changes use fixtures, including the post-install integration case. The final commit still needs its own audit and matching develop CI before promotion. Verify both remote branches and report that evidence without changing the tested tree.

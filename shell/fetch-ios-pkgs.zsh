@@ -5,13 +5,14 @@
 
 usage() {
   cat <<'USAGE'
-Usage: fetch-ios-pkgs.zsh [--dry-run | --download-only] [--debug [FILE]]
+Usage: fetch-ios-pkgs.zsh [--dry-run | --download-only | --restart] [--debug [FILE]]
 
 No arguments     Verify versions, download packages, install CoreTypes then
                  MobileDevice and AppleKIS when applicable, and attempt restart.
 --dry-run        Check Apple metadata and installed versions without installing.
 --download-only  Verify and save packages in ~/Downloads without installing.
---debug [FILE]   Trace discovery on stderr and optionally to a new .log or .txt.
+--restart        Restart usbmuxd only, without downloading or installing packages.
+--debug [FILE]   Trace discovery or recovery on stderr and optionally to a new .log or .txt.
                  Debug alone still installs. Use --dry-run --debug for a preview.
 -h, --help       Show this help without fetching anything.
 
@@ -847,6 +848,16 @@ select_catalog_product() (
 installed_root() { print -r -- /; }
 install_lock_path() { print -r -- /private/tmp/.fetch-ios-pkgs.install.lock; }
 
+acquire_install_lock() {
+  local pending
+  pending="$(install_lock_path)" || return 1
+  if ! /bin/mkdir "$pending" 2>/dev/null; then
+    print -ru2 -- "Cannot acquire $pending. Check for another installation or restart."
+    return 1
+  fi
+  install_lock="$pending"
+}
+
 # The installer reopens verified files by path. A private child alone cannot
 # protect that path if another account can rename it in a shared TMPDIR.
 staging_parent_is_safe() {
@@ -1011,7 +1022,7 @@ finish_package_run() {
   fi
   [[ -z "$lock_dir" ]] || /bin/rmdir "$lock_dir" 2>/dev/null || true
   [[ -z "$install_lock" ]] || /bin/rmdir "$install_lock" 2>/dev/null || true
-  /bin/rm -rf "$work_dir"
+  [[ -z "$work_dir" ]] || /bin/rm -rf "$work_dir"
 }
 
 install_pkg() {
@@ -1028,250 +1039,163 @@ install_pkg() {
   echo
 }
 
-usbmuxd_read_pids() {
-  /usr/bin/pgrep -x usbmuxd
+usbmuxd_sleep() { sleep "$1"; }
+
+# Probe the local command vocabulary without accessing a service or using sudo.
+usbmuxd_has_command() {
+  local usage
+  usage="$(LC_ALL=C /bin/launchctl help "$1" 2>&1)" || return 1
+  [[ "$usage" == *"launchctl $1 "* ]]
 }
 
-usbmuxd_sleep() {
-  sleep "$1"
-}
+usbmuxd_launchctl() { LC_ALL=C "${LAUNCHCTL_CMD[@]}" "$@"; }
 
-usbmuxd_signal() {
-  local signal="$1"
-  shift
-  if (( EUID == 0 )); then
-    /bin/kill "-$signal" "$@"
-  else
-    sudo /bin/kill "-$signal" "$@"
-  fi
-}
-
-usbmuxd_launchctl() {
-  "${LAUNCHCTL_CMD[@]}" "$@"
-}
-
-usbmuxd_plist_exists() {
-  [[ -e "$1" ]]
-}
-
-usbmuxd_snapshot() {
-  local raw result_code pid
-  local -a pids
-
-  if raw="$(usbmuxd_read_pids)"; then
-    result_code=0
-  else
-    result_code=$?
-  fi
-  if (( result_code == 1 )); then
-    return 1
-  elif (( result_code != 0 )); then
-    print -u2 -- "Could not inspect the usbmuxd process list (status $result_code)."
-    return "$result_code"
-  fi
-
-  [[ -n "$raw" ]] || {
-    print -u2 -- "Could not inspect the usbmuxd process list: pgrep returned no PIDs with success."
+# A privileged 'list' selects launchd's system domain. Read only the documented
+# PID/status/label columns. An incomplete or ambiguous response is not absence.
+usbmuxd_refresh() {
+  local observed
+  if ! observed="$(usbmuxd_launchctl list | /usr/bin/awk -v label="$usbmux_label" '
+    NR == 1 { header = (NF == 3 && $1 == "PID" && $2 == "Status" && $3 == "Label"); next }
+    !NF { next }
+    # Unrelated labels can contain spaces. The first two columns must be intact.
+    NF < 3 || ($1 != "-" && $1 !~ /^[1-9][0-9]*$/) || $2 !~ /^-?[0-9]+$/ { bad = 1; next }
+    { rows++ }
+    $3 == label {
+      if (++matches != 1 || NF != 3 || ($1 != "-" && $1 <= 1)) bad = 1
+      pid = $1
+    }
+    END {
+      if (!header || !rows || bad) exit 2
+      print (matches ? (pid == "-" ? "idle" : pid) : "missing")
+    }')"; then
+    discovery_message 'Could not verify the system usbmuxd job. Check administrator access and launchctl output.'
     return 2
-  }
-
-  while IFS= read -r pid; do
-    [[ -n "$pid" ]] || continue
-    if [[ "$pid" != <-> ]] || (( pid <= 0 )); then
-      print -u2 -- "Could not inspect the usbmuxd process list: invalid PID '$pid'."
-      return 2
-    fi
-    pids+=("$pid")
-  done <<< "$raw"
-
-  (( ${#pids} > 0 )) || return 2
-  print -rl -- "${pids[@]}"
+  fi
+  if [[ "$observed" != "$job_state" ]]; then
+    discovery_debug "System job $usbmux_label: $observed"
+    job_state="$observed"
+  fi
 }
 
-usbmuxd_pid_is_present() {
-  local wanted="$1"
-  shift
-  local candidate
-  for candidate in "$@"; do
-    [[ "$candidate" == "$wanted" ]] && return 0
-  done
-  return 1
-}
-
-usbmuxd_signal_live_originals() {
-  local signal="$1"
-  shift
-  local output result_code original
-  local -a current targets
-
-  if output="$(usbmuxd_snapshot)"; then
-    result_code=0
+usbmuxd_replaced() {
+  [[ "$job_state" == <-> && "$job_state" != "$original" ]] || return 1
+  if [[ "$original" == <-> ]]; then
+    echo "usbmuxd RESTARTED with PID: $job_state"
   else
-    result_code=$?
+    echo "usbmuxd STARTED with PID: $job_state"
   fi
-  if (( result_code == 1 )); then
-    return 1
-  elif (( result_code != 0 )); then
-    return "$result_code"
-  fi
-  current=("${(@f)output}")
-  for original in "$@"; do
-    if usbmuxd_pid_is_present "$original" "${current[@]}"; then
-      targets+=("$original")
-    fi
-  done
-  (( ${#targets} > 0 )) || return 1
-  usbmuxd_signal "$signal" "${targets[@]}"
+  discovery_debug "Confirmed usbmuxd PID $job_state (previous state: $original)."
 }
 
 usbmuxd_wait_for_replacement() {
-  local baseline_count="$1"
-  shift
-  local output result_code attempt original
-  local -a originals current
-
-  originals=("$@")
+  local attempt
   for attempt in {0..10}; do
-    if output="$(usbmuxd_snapshot)"; then
-      result_code=0
-    else
-      result_code=$?
+    if (( attempt )); then
+      usbmuxd_sleep 1 || return 2
     fi
-    if (( result_code == 1 )); then
-      current=()
-    elif (( result_code == 0 )); then
-      current=("${(@f)output}")
-    else
-      return 2
-    fi
+    usbmuxd_refresh || return 2
+    usbmuxd_replaced && return 0
+  done
+  return 1
+}
 
-    if (( ${#current} > 0 )); then
-      if (( baseline_count == 0 )); then
-        print -- "usbmuxd STARTED with PID(s): ${current[*]}"
-        return 0
-      fi
-      local originals_gone=1
-      for original in "${originals[@]}"; do
-        if usbmuxd_pid_is_present "$original" "${current[@]}"; then
-          originals_gone=0
-          break
-        fi
-      done
-      if (( originals_gone )); then
-        print -- "usbmuxd RESTARTED with PID(s): ${current[*]}"
-        return 0
-      fi
-    fi
+usbmuxd_plist_status() {
+  local file="$1" permissions label
+  [[ -e "$file" || -L "$file" ]] || return 1
+  [[ -f "$file" && ! -L "$file" ]] || return 2
+  permissions="$(/usr/bin/stat -f '%u:%Lp' "$file")" || return 2
+  [[ "$permissions" == 0:[46][04][04] ]] || return 2
+  label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$file")" || return 2
+  [[ "$label" == "$usbmux_label" ]] || return 2
+}
 
-    (( attempt == 10 )) && break
-    if ! usbmuxd_sleep 1; then
-      print -u2 -- "Could not wait while checking for the usbmuxd replacement."
-      return 2
+usbmuxd_legacy_plist() {
+  local file
+  for file in /Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist \
+              /System/Library/LaunchDaemons/com.apple.usbmuxd.plist; do
+    if usbmuxd_plist_status "$file"; then
+      print -r -- "$file"
+      return 0
+    elif (( $? != 1 )); then
+      return 1
     fi
   done
   return 1
 }
 
-restart_mobile_services() {
-  local usbmux_label="com.apple.usbmuxd"
-
-  local preferred_plist="/Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist"
-  local fallback_plist="/System/Library/LaunchDaemons/com.apple.usbmuxd.plist"
-  local baseline baseline_status wait_status plist plist_status plist_candidate
-  local -a original
-
-  echo "Restarting mobile device services..."
-  echo
-
-  if baseline="$(usbmuxd_snapshot)"; then
-    baseline_status=0
-  else
-    baseline_status=$?
-  fi
-  if (( baseline_status == 1 )); then
-    original=()
-    echo "No usbmuxd process is running; waiting for a fresh start."
-  elif (( baseline_status == 0 )); then
-    original=("${(@f)baseline}")
-    echo "Observed usbmuxd PID(s): ${original[*]}"
-  else
+usbmuxd_request() {
+  discovery_debug "Requesting launchctl $*"
+  if ! usbmuxd_launchctl "$@"; then
+    discovery_message "launchctl $1 failed. No further service changes will be attempted."
     return 1
   fi
+}
 
-  if (( ${#original} > 0 )); then
-    echo "Stopping original usbmuxd process(es) with TERM..."
-    if ! usbmuxd_signal_live_originals TERM "${original[@]}"; then
-      print -u2 -- "TERM could not be sent to the original usbmuxd process(es); continuing recovery."
-    fi
-  fi
+restart_mobile_services() {
+  local version="$1" usbmux_label=com.apple.usbmuxd target=system/com.apple.usbmuxd
+  local job_state='' original plist wait_status legacy=0
+  local -a LAUNCHCTL_CMD start_cmd stop_cmd
+  [[ "$version" == 10.* ]] && legacy=1
+  LAUNCHCTL_CMD=(/bin/launchctl)
+  (( EUID == 0 )) || LAUNCHCTL_CMD=(sudo /bin/launchctl)
 
-  if (( ${#original} > 0 )); then
-    if usbmuxd_wait_for_replacement "${#original}" "${original[@]}"; then
-      return 0
-    else
-      wait_status=$?
-      (( wait_status == 2 )) && return 1
-    fi
-  fi
-
-  echo "Trying launchctl kickstart -k..."
-  if ! usbmuxd_launchctl kickstart -k "system/$usbmux_label"; then
-    print -u2 -- "launchctl kickstart -k failed; continuing recovery."
-  fi
-  if usbmuxd_wait_for_replacement "${#original}" "${original[@]}"; then
-    return 0
+  discovery_debug "Checking usbmuxd on macOS $version. Legacy fallbacks enabled: $legacy"
+  usbmuxd_refresh || return 1
+  original="$job_state"
+  # Authenticate on the first read, never in the middle of stopping a job.
+  (( EUID == 0 )) || LAUNCHCTL_CMD=(sudo -n /bin/launchctl)
+  if usbmuxd_has_command kickstart; then
+    start_cmd=(kickstart "$target")
+  elif (( legacy )) && usbmuxd_has_command start; then
+    start_cmd=(start "$usbmux_label")
   else
-    wait_status=$?
-    (( wait_status == 2 )) && return 1
+    discovery_message 'No supported launchctl start command. Leaving usbmuxd unchanged.'
+    return 1
   fi
+  discovery_debug "Available start command: launchctl ${start_cmd[*]}"
 
-  if (( ${#original} > 0 )); then
-    echo "Trying force-kill fallback for original usbmuxd process(es)..."
-    if ! usbmuxd_signal_live_originals KILL "${original[@]}"; then
-      print -u2 -- "Force-kill could not be sent to the original usbmuxd process(es); continuing recovery."
-    fi
-    if usbmuxd_wait_for_replacement "${#original}" "${original[@]}"; then
-      return 0
+  if [[ "$original" == <-> ]]; then
+    if usbmuxd_has_command kill; then
+      stop_cmd=(kill SIGTERM "$target")
+    elif (( legacy )) && usbmuxd_has_command stop; then
+      stop_cmd=(stop "$usbmux_label")
     else
-      wait_status=$?
-      (( wait_status == 2 )) && return 1
-    fi
-  fi
-
-  plist=""
-  for plist_candidate in "$preferred_plist" "$fallback_plist"; do
-    usbmuxd_plist_exists "$plist_candidate"
-    plist_status=$?
-    if (( plist_status == 0 )); then
-      plist="$plist_candidate"
-      break
-    fi
-    if (( plist_status != 1 )); then
-      print -u2 -- "Could not inspect legacy usbmuxd plist: $plist_candidate (status $plist_status)."
+      discovery_message 'No supported graceful stop command. Leaving usbmuxd unchanged.'
       return 1
     fi
-  done
-
-  if [[ -n "$plist" ]]; then
-    echo "Trying legacy launchctl unload/load with $plist..."
-    if ! usbmuxd_launchctl unload "$plist"; then
-      print -u2 -- "legacy launchctl unload failed; continuing recovery."
-    fi
-    if ! usbmuxd_launchctl load "$plist"; then
-      print -u2 -- "legacy launchctl load failed; continuing recovery."
-    fi
-    if usbmuxd_wait_for_replacement "${#original}" "${original[@]}"; then
-      return 0
-    else
+    # Avoid terminating an automatic replacement during authentication or probing.
+    usbmuxd_refresh || return 1
+    usbmuxd_replaced && return 0
+    if [[ "$job_state" == "$original" ]]; then
+      echo 'Requesting a graceful usbmuxd restart...'
+      usbmuxd_request "${stop_cmd[@]}" || return 1
+      usbmuxd_wait_for_replacement && return 0
       wait_status=$?
-      (( wait_status == 2 )) && return 1
+      (( wait_status == 1 )) || return 1
     fi
-  else
-    echo "No legacy usbmuxd launchd plist was found."
   fi
 
-  echo "Could not confirm usbmuxd restarted."
-  echo "Most reliable fallback: unplug the iPhone, reconnect it, or reboot the Mac."
+  if [[ "$job_state" == missing ]] && (( legacy )) && usbmuxd_has_command load; then
+    if ! plist="$(usbmuxd_legacy_plist)"; then
+      discovery_message 'No trusted Apple usbmuxd plist was found for legacy recovery.'
+      return 1
+    fi
+    usbmuxd_refresh || return 1
+    usbmuxd_replaced && return 0
+    if [[ "$job_state" == missing ]]; then
+      usbmuxd_request load "$plist" || return 1
+      usbmuxd_refresh || return 1
+      usbmuxd_replaced && return 0
+    fi
+  fi
+  if [[ "$job_state" == idle ]]; then
+    echo 'Starting the registered usbmuxd service...'
+    usbmuxd_request "${start_cmd[@]}" || return 1
+    usbmuxd_wait_for_replacement && return 0
+  fi
+
+  discovery_message "Could not confirm usbmuxd restarted (state: $job_state). No forced restart or unload attempted."
+  echo 'When no device operation is active, reconnect the cable or reboot the Mac.'
   return 1
 }
 
@@ -1310,9 +1234,9 @@ run_ios_package_command() {
           shift
         fi
         ;;
-      --dry-run|--download-only)
+      --dry-run|--download-only|--restart)
         if [[ "$mode" != install ]]; then
-          print -u2 -- 'Choose only one of --dry-run or --download-only.'
+          print -u2 -- 'Choose only one of --dry-run, --download-only or --restart.'
           return 2
         fi
         mode="${arg#--}"
@@ -1326,16 +1250,16 @@ run_ios_package_command() {
   umask 077
   if [[ -n "$ios_log_file" ]]; then
     open_discovery_log "$ios_log_file" || return 1
-    print -ru2 -- "Discovery log: $ios_log_file"
+    print -ru2 -- "Debug log: $ios_log_file"
   fi
   discovery_debug "Mode $mode, Zsh $ZSH_VERSION"
   local kernel_name macos_name macos_version hardware_architecture catalog_url public_url selection
-  local public_keys key public_file work_parent=/private/tmp pending_lock
-  local -a selected catalogs INSTALLER_CMD LAUNCHCTL_CMD urls sizes digests roles
+  local public_keys key public_file work_parent=/private/tmp
+  local -a selected catalogs INSTALLER_CMD urls sizes digests roles
   local pkg_name pkg_url size digest index mobile_name apple_kis_url=''
   if ! kernel_name="$(get_kernel_name)" || [[ "$kernel_name" != Darwin ]] || ! macos_name="$(get_macos_name)" ||
      [[ "$macos_name" != (macOS|'Mac OS X'|'Mac OS X Server'|'OS X') ]]; then
-    discovery_message 'Could not verify a macOS host. Refusing to select device support packages.'
+    discovery_message 'Could not verify a macOS host.'
     return 1
   fi
   if ! macos_version="$(get_macos_version)" || ! is_valid_product_version "$macos_version"; then
@@ -1356,16 +1280,26 @@ run_ios_package_command() {
   discovery_debug "Target $macos_name $macos_version ($hardware_architecture)"
 
   if ! staging_parent_is_safe "$work_parent"; then
-    discovery_message "Cannot verify $work_parent for private package staging. Stopping before discovery."
+    discovery_message "Cannot verify $work_parent for private package staging or locking."
     return 1
   fi
-  work_dir="$(/usr/bin/mktemp -d "$work_parent/fetch-ios-pkgs.XXXXXXXX")" || return 1
   # Zsh can stop a nested EXIT handler early once a signal has requested exit.
   # Complete rollback first and let the ordinary EXIT handler skip a repeat.
   trap 'finish_package_run' EXIT
   trap 'finish_package_run; exit 129' HUP
   trap 'finish_package_run; exit 130' INT
   trap 'finish_package_run; exit 143' TERM
+  if [[ "$mode" == restart ]]; then
+    acquire_install_lock || return 1
+    echo 'Restarting usbmuxd interrupts device connections. No packages will be downloaded or installed.'
+    if (( EUID != 0 )); then
+      echo 'Service recovery may ask for an administrator password.'
+      print_password_visibility_notice
+    fi
+    restart_mobile_services "$macos_version" || return 1
+    return 0
+  fi
+  work_dir="$(/usr/bin/mktemp -d "$work_parent/fetch-ios-pkgs.XXXXXXXX")" || return 1
   echo 'Checking Apple software catalogs...'
   if catalog_url="$(get_catalog_url)" && [[ -n "$catalog_url" ]]; then
     print -r -- "DeveloperSeed: $catalog_url"
@@ -1449,12 +1383,7 @@ run_ios_package_command() {
   if [[ "$mode" == install ]]; then
     # The target volume is shared by all users. Serialize the final comparison
     # through installation and service recovery, including across home folders.
-    pending_lock="$(install_lock_path)" || return 1
-    if ! /bin/mkdir "$pending_lock" 2>/dev/null; then
-      print -u2 -- "Cannot acquire $pending_lock. Check for another installation."
-      return 1
-    fi
-    install_lock="$pending_lock"
+    acquire_install_lock || return 1
     check_installed "$work_dir" final-receipts > "$work_dir/final-check" || return 1
   fi
   publish_dir="$(/usr/bin/mktemp -d "$lock_dir/save.XXXXXXXX")" || return 1
@@ -1471,10 +1400,8 @@ run_ios_package_command() {
 
   if (( EUID == 0 )); then
     INSTALLER_CMD=(/usr/sbin/installer)
-    LAUNCHCTL_CMD=(/bin/launchctl)
   else
     INSTALLER_CMD=(sudo /usr/sbin/installer)
-    LAUNCHCTL_CMD=(sudo /bin/launchctl)
   fi
 
   echo 'Installing downloaded packages...'
@@ -1503,7 +1430,7 @@ run_ios_package_command() {
   else
     echo 'Restarting usbmuxd to reload device support.'
   fi
-  if ! restart_mobile_services; then
+  if ! restart_mobile_services "$macos_version"; then
     echo 'Mobile device services restart could not be confirmed.'
   fi
   echo 'If the device does not reappear, unlock it and reconnect its cable.'
