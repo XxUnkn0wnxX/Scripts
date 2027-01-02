@@ -1500,6 +1500,10 @@ def test_modern_main_selects_and_processes_applekis_in_order(tmp_path: Path, mod
     trace = tmp_path / f"modern-{mode or 'default'}.trace"
     home = tmp_path / f"modern-home-{mode or 'default'}"
     home.mkdir()
+    if mode == "--download-only":
+        (home / "Downloads").mkdir()
+        for name in ("CoreTypes.pkg", "MobileDeviceOnDemandPackage.pkg", "AppleKIS.pkg"):
+            (home / "Downloads" / name).write_bytes(b"previous package")
     args = (mode,) if mode else ()
     result = _run_zsh(
         _main_body(
@@ -2532,6 +2536,89 @@ def test_conflicting_primary_framework_version_is_not_used_for_a_dry_run(tmp_pat
     assert "Conflicting MobileDevice versions" in result.stderr
     assert "execution error" not in result.stderr
     assert not (tmp_path / "home/Downloads").exists()
+
+
+@pytest.mark.parametrize("failure", ("copy", "move", "INT", "TERM", "HUP", "conflict", "directory"))
+def test_incomplete_publication_restores_only_our_files(tmp_path: Path, failure: str):
+    fixture = _main_fixture(tmp_path)
+    downloads = tmp_path / "home/Downloads"
+    downloads.mkdir(parents=True)
+    core = downloads / "CoreTypes.pkg"
+    mobile = downloads / "MobileDeviceOnDemandPackage.pkg"
+    kis = downloads / "AppleKIS.pkg"
+    core.write_bytes(b"original core")
+    kis.write_bytes(b"original KIS")
+    trace = tmp_path / "save.trace"
+    # Exercise a failed third move and signals after the second rename, when
+    # the old CoreTypes needs restoring and the new MobileDevice needs removal.
+    mock = f'FAIL_SAVE={failure}\n' + r'''
+copy_download() {
+  /bin/cp "$1" "$2" || return 1
+  if [[ "$FAIL_SAVE" == copy && "$2" == */AppleKIS.pkg ]]; then
+    print -rn -- truncated > "$2"
+    print -r -- "fault|copy" >> "$TRACE"
+  fi
+}
+functions[real_move_download]=$functions[move_download]
+move_download() {
+  if [[ "$1" == */previous/* ]]; then
+    real_move_download "$@"
+    return $?
+  fi
+  if [[ "$FAIL_SAVE" == move && "$2" == */AppleKIS.pkg ]]; then
+    print -r -- "fault|move" >> "$TRACE"
+    return 1
+  fi
+  if [[ "$FAIL_SAVE" == directory && "$2" == */AppleKIS.pkg ]]; then
+    /bin/mv "$2" "$HOME/old-kis" || return 1
+    /bin/mkdir "$2" || return 1
+    print -rn -- unrelated > "$2/AppleKIS.pkg"
+    print -r -- "fault|directory" >> "$TRACE"
+  fi
+  real_move_download "$@" || return 1
+  print -r -- "moved|${2:t}" >> "$TRACE"
+  if [[ "$2" == */MobileDeviceOnDemandPackage.pkg ]]; then
+    case "$FAIL_SAVE" in
+      INT|TERM|HUP)
+        print -r -- "fault|$FAIL_SAVE" >> "$TRACE"
+        /bin/kill -s "$FAIL_SAVE" "$$"
+        ;;
+      conflict)
+        print -rn -- unrelated > "$HOME/other"
+        /bin/mv -f "$HOME/other" "$HOME/Downloads/CoreTypes.pkg" || return 1
+        print -r -- "fault|conflict" >> "$TRACE"
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+'''
+    args = ("--download-only",) if failure in ("TERM", "copy") else ()
+    body = _main_body(fixture, trace, args, host_version="14.6.1", extra_mocks=mock)
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == {"INT": 130, "TERM": 143, "HUP": 129}.get(failure, 1), result.stderr
+    lines = _trace_lines(trace)
+    assert f"fault|{failure}" in lines
+    assert [line for line in lines if line.startswith("moved|")] == (
+        [] if failure == "copy" else ["moved|CoreTypes.pkg", "moved|MobileDeviceOnDemandPackage.pkg"]
+    )
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
+    assert not mobile.exists()
+    if failure == "directory":
+        assert (kis / "AppleKIS.pkg").read_bytes() == b"unrelated"
+        assert (downloads.parent / "old-kis").read_bytes() == b"original KIS"
+    else:
+        assert kis.read_bytes() == b"original KIS"
+    assert not (tmp_path / "tmp/installation.lock").exists()
+    _assert_private_staging_cleaned(lines)
+    if failure == "conflict":
+        assert "Could not fully restore" in result.stderr and core.read_bytes() == b"unrelated"
+        backups = list(downloads.glob(".fetch-ios-pkgs.lock/save.*/previous/CoreTypes.pkg"))
+        assert len(backups) == 1 and backups[0].read_bytes() == b"original core"
+    else:
+        assert core.read_bytes() == b"original core"
+        assert set(downloads.iterdir()) == {core, kis}
 
 
 def test_publication_refuses_symlinks_before_replacing_an_existing_file(tmp_path: Path):

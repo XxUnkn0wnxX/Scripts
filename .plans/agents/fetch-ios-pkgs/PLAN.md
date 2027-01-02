@@ -62,5 +62,6 @@ Keep direct Apple downloads and the local installation path. The Mac’s true sy
 | --- | --- |
 | T07.01 | Review the complete release diff and close any blocking findings. Verify staging, package publication, installer output and cleanup with offline tests and a live metadata preview. Keep real installs, devices and services out of scope. |
 | T07.02 | Confirm the scope, documentation, develop-only CI triggers and fast-forward ancestry before publishing the candidate. Require independent review of the repair. |
+| T07.03 | Protect the complete set in Downloads on a failed save or catchable interruption. Keep existing filenames, verify copies and cover rollback, recovery limits and failure isolation in tests and the guide. Repeat review and validation before promotion. |
 
 The user authorized promotion to `master` only after this audit and successful CI on the exact `develop` commit. Verify both remote refs after promotion and report the final commit and run links in the delivery message.

@@ -54,3 +54,4 @@
 | --- | --- | --- |
 | [x] | T07.01 | The staging finding is closed. Offline tests cover the verified installer paths, Downloads copies, cleanup and verbose output. The live metadata preview passed. |
 | [x] | T07.02 | Independent review passed. The scoped changes, guide, develop-only workflow guards and fast-forward ancestry were checked. Promotion remains conditional on exact-commit CI. |
+| [x] | T07.03 | Copy checks, interruption handling and rollback protect the Downloads set. Tests and docs cover incomplete recovery. Independent review and local validation passed. |

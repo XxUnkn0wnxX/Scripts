@@ -925,6 +925,95 @@ verify_package() {
   /bin/mkdir "$folder" && extract_package_info "$file" "$folder"
 }
 
+download_file_id() {
+  [[ ! -L "$1" ]] || return 1
+  if [[ ! -e "$1" ]]; then
+    print -r -- absent
+  else
+    [[ -f "$1" ]] && /usr/bin/stat -f '%d:%i' "$1"
+  fi
+}
+
+copy_download() { /bin/cp "$1" "$2"; }
+
+# Use the exact destination. BSD mv can treat a newly appeared directory
+# as a container and replace an unrelated file inside it.
+move_download() {
+  /usr/bin/osascript -l JavaScript - "$1" "$2" <<'JXA'
+ObjC.import('Foundation');
+function run(argv) {
+    ObjC.bindFunction('rename', ['int', ['char *', 'char *']]);
+    if ($.rename(argv[0], argv[1]) !== 0) throw new Error('Could not replace ' + argv[1]);
+}
+JXA
+}
+
+# Keep both generations on the Downloads volume. The EXIT handler uses the
+# recorded identities even if a signal arrives immediately after a rename.
+save_downloads() {
+  local name dest ready backup
+  /bin/mkdir "$publish_dir/previous" || return 1
+  for name in "${names[@]}"; do
+    dest="$target_dir/$name"
+    ready="$publish_dir/$name"
+    backup="$publish_dir/previous/$name"
+    original_ids[$name]="$(download_file_id "$dest")" || {
+      print -ru2 -- "Refusing to replace a directory, symbolic link or special file: $dest"
+      return 1
+    }
+    if [[ "${original_ids[$name]}" != absent ]]; then
+      /bin/ln "$dest" "$backup" 2>/dev/null ||
+        { /bin/cp -p "$dest" "$backup" && /usr/bin/cmp -s "$dest" "$backup"; } || return 1
+    fi
+    copy_download "$download_dir/$name" "$ready" &&
+      /usr/bin/cmp -s "$download_dir/$name" "$ready" || return 1
+    saved_ids[$name]="$(download_file_id "$ready")" || return 1
+  done
+
+  publishing=1
+  for name in "${names[@]}"; do
+    dest="$target_dir/$name"
+    [[ "$(download_file_id "$dest")" == "${original_ids[$name]}" ]] &&
+      move_download "$publish_dir/$name" "$dest" &&
+      [[ "$(download_file_id "$dest")" == "${saved_ids[$name]}" ]] || return 1
+  done
+  publishing=0
+}
+
+restore_downloads() {
+  local name dest failed=0
+  for name in "${names[@]}"; do
+    [[ -f "$publish_dir/$name" ]] && continue
+    dest="$target_dir/$name"
+    # Never remove another program's replacement while rolling back our save.
+    if [[ "$(download_file_id "$dest")" != "${saved_ids[$name]}" ]] ||
+       ! /usr/bin/cmp -s "$download_dir/$name" "$dest"; then
+      failed=1
+    elif [[ "${original_ids[$name]}" == absent ]]; then
+      /bin/rm -f "$dest" || failed=1
+    else
+      move_download "$publish_dir/previous/$name" "$dest" || failed=1
+    fi
+  done
+  return "$failed"
+}
+
+finish_package_run() {
+  (( cleanup_done )) && return 0
+  trap '' HUP INT TERM
+  setopt localoptions
+  set +e
+  cleanup_done=1
+  if (( publishing )) && ! restore_downloads; then
+    print -ru2 -- "Could not fully restore Downloads. Keep the recovery files in $publish_dir/previous."
+  elif [[ -n "$publish_dir" ]]; then
+    /bin/rm -rf "$publish_dir"
+  fi
+  [[ -z "$lock_dir" ]] || /bin/rmdir "$lock_dir" 2>/dev/null || true
+  [[ -z "$install_lock" ]] || /bin/rmdir "$install_lock" 2>/dev/null || true
+  /bin/rm -rf "$work_dir"
+}
+
 install_pkg() {
   local pkg_path="$1"
 
@@ -1186,7 +1275,19 @@ restart_mobile_services() {
   return 1
 }
 
-fetch_ios_pkgs_main() (
+# Keep the transaction in the launched process so a signal to the script PID
+# reaches it. The outer scope keeps the cleanup state alive for Zsh's EXIT trap.
+fetch_ios_pkgs_main() {
+  setopt localoptions localtraps
+  local work_dir='' target_dir="$HOME/Downloads" download_dir='' publish_dir='' lock_dir='' install_lock=''
+  local publishing=0 cleanup_done=0
+  local -A original_ids saved_ids
+  local -a names
+  run_ios_package_command "$@"
+}
+
+run_ios_package_command() {
+  setopt localoptions localtraps
   set -euo pipefail
 
   local mode=install arg ios_debug=0 ios_log_file=''
@@ -1228,10 +1329,9 @@ fetch_ios_pkgs_main() (
     print -ru2 -- "Discovery log: $ios_log_file"
   fi
   discovery_debug "Mode $mode, Zsh $ZSH_VERSION"
-  local kernel_name macos_name macos_version hardware_architecture catalog_url public_url selection work_dir
-  local public_keys key public_file work_parent=/private/tmp
-  local target_dir="$HOME/Downloads" download_dir='' publish_dir='' lock_dir='' install_lock='' pending_lock
-  local -a selected catalogs INSTALLER_CMD LAUNCHCTL_CMD names urls sizes digests roles
+  local kernel_name macos_name macos_version hardware_architecture catalog_url public_url selection
+  local public_keys key public_file work_parent=/private/tmp pending_lock
+  local -a selected catalogs INSTALLER_CMD LAUNCHCTL_CMD urls sizes digests roles
   local pkg_name pkg_url size digest index mobile_name apple_kis_url=''
   if ! kernel_name="$(get_kernel_name)" || [[ "$kernel_name" != Darwin ]] || ! macos_name="$(get_macos_name)" ||
      [[ "$macos_name" != (macOS|'Mac OS X'|'Mac OS X Server'|'OS X') ]]; then
@@ -1260,10 +1360,12 @@ fetch_ios_pkgs_main() (
     return 1
   fi
   work_dir="$(/usr/bin/mktemp -d "$work_parent/fetch-ios-pkgs.XXXXXXXX")" || return 1
-  trap '[[ -z "$publish_dir" ]] || /bin/rm -rf "$publish_dir"
-        [[ -z "$lock_dir" ]] || /bin/rmdir "$lock_dir" 2>/dev/null || true
-        [[ -z "$install_lock" ]] || /bin/rmdir "$install_lock" 2>/dev/null || true
-        /bin/rm -rf "$work_dir"' EXIT
+  # Zsh can stop a nested EXIT handler early once a signal has requested exit.
+  # Complete rollback first and let the ordinary EXIT handler skip a repeat.
+  trap 'finish_package_run' EXIT
+  trap 'finish_package_run; exit 129' HUP
+  trap 'finish_package_run; exit 130' INT
+  trap 'finish_package_run; exit 143' TERM
   echo 'Checking Apple software catalogs...'
   if catalog_url="$(get_catalog_url)" && [[ -n "$catalog_url" ]]; then
     print -r -- "DeveloperSeed: $catalog_url"
@@ -1355,17 +1457,12 @@ fetch_ios_pkgs_main() (
     install_lock="$pending_lock"
     check_installed "$work_dir" final-receipts > "$work_dir/final-check" || return 1
   fi
-  publish_dir="$(/usr/bin/mktemp -d "$target_dir/.fetch-ios-pkgs.XXXXXXXX")" || return 1
-  for pkg_name in "${names[@]}"; do
-    if [[ -d "$target_dir/$pkg_name" || -L "$target_dir/$pkg_name" ]]; then
-      print -u2 -- "Refusing to replace a directory or symbolic link: $target_dir/$pkg_name"
-      return 1
-    fi
-    /bin/cp "$download_dir/$pkg_name" "$publish_dir/$pkg_name" || return 1
-  done
-  for pkg_name in "${names[@]}"; do
-    /bin/mv -f "$publish_dir/$pkg_name" "$target_dir/$pkg_name" || return 1
-  done
+  publish_dir="$(/usr/bin/mktemp -d "$lock_dir/save.XXXXXXXX")" || return 1
+  if ! save_downloads; then
+    print -u2 -- 'Failed to save the complete package set. No packages were installed.'
+    return 1
+  fi
+  trap - HUP INT TERM
   printf 'Files saved in: %s\n\n' "$target_dir"
   if [[ "$mode" == download-only ]]; then
     echo 'Download complete. No packages installed; no services restarted.'
@@ -1411,7 +1508,7 @@ fetch_ios_pkgs_main() (
   fi
   echo 'If the device does not reappear, unlock it and reconnect its cable.'
   echo 'Done.'
-)
+}
 
 # Allow offline tests to source the helpers without downloads or privileged work.
 if [[ "$ZSH_EVAL_CONTEXT" == toplevel ]]; then

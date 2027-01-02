@@ -90,3 +90,13 @@ Independent review found that a shared, unprotected `TMPDIR` could allow another
 On Intel Big Sur, 225 tests passed on Zsh 5.8 in 51.23 s. Seventeen focused cases passed on both 5.3.1 and 5.9.2, including staging, cleanup and verbose installer output with and without a debug log. The metadata-only preview checked nine catalogs and selected `142-44118` with two equal-version reinstalls and no AppleKIS. All 56 log lines matched console diagnostics.
 
 Publish the candidate to `develop` and verify the matching hosted jobs. If a job fails or the branch tips change, stop promotion and reassess. Fast-forward `master` only to the verified commit, read back both remote refs and return to `develop`. The delivery report carries the final revision and CI links so the promoted tree stays identical to the tested tree.
+
+## Interrupted saves
+
+Before promotion the user asked for protection against incomplete downloads and a further audit. The first candidate, `cac6566`, passed [offline CI](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53265170966) and [verified downloads](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53265195231) on native Intel and Apple Silicon. All six jobs passed 225 tests. Those results predate the rollback work.
+
+The script now byte-compares every staged copy and preserves earlier files before replacing any package. If a save fails or the script catches an interruption, it checks the identity and contents of each replacement before attempting rollback. A recovery conflict preserves the backup directory and Downloads lock. The guide explains how to handle an uncatchable interruption. The individual filenames remain visible throughout the save, so readers should wait for the completion message.
+
+Review caught a directory replacement race and a signal sent only to the launcher. Publication and restoration now use exact-path renames. The launcher handles cancellation in its own process and completes cleanup before exiting. Independent review accepted both fixes. All 16 focused cases passed on Zsh 5.0.5, 5.3.1 and 5.9.2 on Intel Big Sur. A new metadata-only preview again checked nine catalogs and selected `142-44118` without AppleKIS.
+
+All 232 tests passed on system Zsh 5.8 in 76.99 s. The slowest case took 1.32 s and exercised a real filesystem conflict. The release gate requires one more audit of the committed revision and fresh CI before promotion. Verify the remote result and report it without a follow-up change to the tested tree.
