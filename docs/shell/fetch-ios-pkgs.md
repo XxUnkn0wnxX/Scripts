@@ -32,6 +32,8 @@ Only the default mode can request administrator access. Password entry in Termin
 
 The script uses macOS tools including Zsh, `curl`, `osascript` with JavaScript for Automation and Foundation, `xar` and `pkgutil`. JavaScript for Automation requires OS X 10.10 or later. Apple’s package requirements can be stricter. ARM capability and Rosetta translation checks take precedence over an Intel result from `uname`.
 
+Use a native Terminal on Apple Silicon. The script does not require or install Rosetta. The translation check keeps an Intel shell from misidentifying the Mac. It does not change how macOS launches mobile services.
+
 These results use Apple metadata checked on 2 January 2027. All commands ran on an Intel Mac with Big Sur 11.7.11.
 
 | Host evaluated | What was verified |
@@ -97,6 +99,29 @@ FETCH_IOS_PKGS_ZSH=/usr/local/bin/zsh python3 -m pytest -q tests/fetch_ios_pkgs
 ```
 
 Fixtures exercise the real macOS metadata parser with generated catalogs, distributions, receipts and bundle plists. They simulate Intel, ARM and Rosetta detection, transfer failures, package trust failures, installer results and daemon recovery. The suite makes no live Apple requests or service changes. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
+
+</details>
+
+<details>
+<summary>🍎 Run the manual GitHub Actions checks</summary>
+
+The [Fetch iOS packages workflow](../../.github/workflows/fetch-ios-pkgs.yml) runs only by manual dispatch. Its jobs require the `develop` branch. Pushes, pull requests and schedules do not start them.
+
+GitHub [requires the workflow on the default branch for initial registration](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch). While the file exists only on `develop` and the default branch is `master`, the **Run workflow** button may be unavailable and the CLI can return HTTP 404.
+
+Once registered, select **Actions → Fetch iOS packages → Run workflow**, choose `develop` and pick an Apple check. The equivalent GitHub CLI command for the default run is
+
+```sh
+gh workflow run fetch-ios-pkgs.yml --ref develop -f apple_check=offline
+```
+
+| Apple check | What runs on each Mac |
+| --- | --- |
+| `offline` | Check native execution, hardware detection and Zsh syntax, then run all [iOS package tests](../../tests/fetch_ios_pkgs/). Missing or skipped coverage fails the job. |
+| `metadata` | Run the offline checks and then `--dry-run` against Apple’s catalogs and the runner’s installed versions. |
+| `download-only` | Run the offline checks and then verify real packages with `--download-only` in temporary storage. |
+
+The three jobs use macOS 15 on Intel and macOS 15 and 26 on Apple Silicon. Each can run for up to 30 minutes once assigned a runner. One failure leaves the other jobs running. No mode installs Apple packages, uploads downloads or restarts mobile services.
 
 </details>
 

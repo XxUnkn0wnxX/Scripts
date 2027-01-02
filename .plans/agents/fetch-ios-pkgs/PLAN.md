@@ -28,3 +28,12 @@ All implementation depends on G01. One writer integrates the shared script. Test
 | T03.01 | After integration, test the actual CLI and failure boundaries with offline fixtures. Exercise older and newer Intel, native ARM and Rosetta, catalog fallback, compatibility, dynamic components, version ordering, trust failures and service isolation. Run the complete affected suite, syntax and focused cross-shell checks. Verify discovery against Apple metadata without package installation, recording hardware and simulation limits. |
 | T03.02 | After behavior stabilizes, update the linked guide with concise commands, compatibility, safety, troubleshooting and collapsible test details. Check links and historical claims. Obtain an independent review of integrated code, tests and documentation, close findings and confirm the final evidence. |
 | T03.03 | After all preceding gates, review the scoped diff and privacy, commit once and push only develop at the end. Verify the remote ref and unchanged master. Record post-publication verification in the delivery report. |
+
+## G04 · Manual macOS CI
+
+The requested follow-up is limited to this script on `develop`. Keep future tests for this script in the same workflow. Unrelated scripts need their own scope.
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T04.01 | Add one manually dispatched GitHub Actions workflow with a develop-only job guard. Check native Intel and Apple Silicon execution, syntax and the existing offline suite. Guard against skipped coverage. Document manual use and verify the configuration locally. |
+| T04.02 | Push only develop and request a manual run at the published revision. Observe the matching jobs through completion if GitHub accepts the request. Report a registration failure separately from runner failures. Keep master and the default branch setting unchanged. |

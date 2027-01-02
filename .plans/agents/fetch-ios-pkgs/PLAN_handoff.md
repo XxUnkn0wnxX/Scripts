@@ -23,7 +23,11 @@ Coordinated route through G01, G02 and G03. The parent owns records, implementat
 
 ## Delivery boundary
 
-This checkpoint precedes the one authorised commit and push to develop. The delivery report records the final remote comparison. If interrupted, inspect local and remote develop and master before resuming. Never repeat a completed push, publish another branch or force a ref update. Recheck any changed implementation against the affected tests and audit before delivery.
+The original overhaul was published to develop at `2dd2fad`. The remote master branch stayed at `75bb178`.
+
+The user then requested a manual-only workflow, a develop-only push and a run on the new revision. GitHub’s default branch is master. A first manual dispatch can be unavailable until the workflow is registered there. Keep the trigger and branch restrictions intact. Check the remote revision and any existing dispatch before retrying. Treat missing registration as a launch blocker, never as a passed CI run.
+
+The manual workflow passed local validation with actionlint 1.7.12 and an independent review. On Intel Big Sur the native host step passed and the exact offline command ran 171 tests in 31.62 s with no skips. Wrong refs, a mismatched commit, an unexpected CPU, empty results and skipped tests all failed their respective checks. This is local evidence only. T04.02 requires the remote dispatch result on the published revision.
 
 ## Design decisions from review
 

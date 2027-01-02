@@ -23,6 +23,11 @@
 | --- | --- | --- |
 | [x] | T03.01 | Offline suite, syntax, cross-shell and metadata checks pass with host and simulation limits stated. |
 | [x] | T03.02 | Polished guide, test instructions, links and independent final review of code, tests and documentation complete. |
-| [ ] | T03.03 | Reviewed change committed and pushed to develop only. Remote verification belongs in the delivery report. |
+| [x] | T03.03 | Verified the develop-only push of `2dd2fad`. Remote master stayed at `75bb178`. |
 
-This is the pre-publication snapshot. The final delivery report records the pushed commit and remote branch checks.
+## G04 · Manual macOS CI
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T04.01 | One script-specific manual workflow, guarded to develop, with native Mac checks, complete offline coverage, local validation and usage instructions. |
+| [ ] | T04.02 | Develop-only publication and verification of the requested manual run on the published commit. |

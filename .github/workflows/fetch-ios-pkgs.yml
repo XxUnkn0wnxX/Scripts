@@ -1,0 +1,91 @@
+name: Fetch iOS packages
+run-name: Fetch iOS packages · ${{ inputs.apple_check }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      apple_check:
+        description: Optional Apple check after the offline tests
+        type: choice
+        default: offline
+        options:
+          - offline
+          - metadata
+          - download-only
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/develop'
+    name: ${{ matrix.runner }} · ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-26
+            arch: arm64
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check native macOS, hardware detection and Zsh syntax
+        shell: /bin/zsh -ef {0}
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/develop ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          /bin/zsh -fn shell/fetch-ios-pkgs.zsh
+          source shell/fetch-ios-pkgs.zsh
+          machine="$(/usr/bin/uname -m)"
+          detected="$(get_hardware_architecture)"
+          print -r -- "macOS $(get_macos_version), Zsh $ZSH_VERSION, shell $machine, detected $detected"
+          [[ "$machine" == "$EXPECTED_ARCH" && "$detected" == "$EXPECTED_ARCH" ]]
+          [[ "$(read_rosetta_translation || true)" != 1 ]]
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install the test runner
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: pytest==9.0.3
+
+      - name: Run the offline suite and reject skipped tests
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          FETCH_IOS_PKGS_ZSH: /bin/zsh
+        run: |
+          python -m pytest -q -rs -p no:cacheprovider --durations=5 \
+            --junitxml="$RUNNER_TEMP/ios-tests.xml" tests/fetch_ios_pkgs
+          python - "$RUNNER_TEMP/ios-tests.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          report = ElementTree.parse(sys.argv[1])
+          cases = report.findall(".//testcase")
+          skipped = report.findall(".//skipped")
+          if not cases or skipped:
+              sys.exit(f"Incomplete suite. Found {len(cases)} cases and {len(skipped)} skips.")
+          PY
+
+      - name: Preview Apple catalogs and compare installed versions
+        if: inputs.apple_check == 'metadata'
+        run: /bin/zsh -f shell/fetch-ios-pkgs.zsh --dry-run
+
+      - name: Verify Apple packages in temporary storage
+        if: inputs.apple_check == 'download-only'
+        run: |
+          export HOME="$RUNNER_TEMP/ios-download"
+          mkdir -p "$HOME"
+          /bin/zsh -f shell/fetch-ios-pkgs.zsh --download-only
