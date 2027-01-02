@@ -29,7 +29,19 @@ The user then requested a manual-only workflow, a develop-only push and a run on
 
 The manual workflow passed local validation with actionlint 1.7.12 and an independent review. On Intel Big Sur the native host step passed and the exact offline command ran 171 tests in 31.62 s with no skips. Wrong refs, a mismatched commit, an unexpected CPU, empty results and skipped tests all failed their respective checks. This is local evidence only. The develop-only push of `67ae0a7` was verified. The workflow was absent from the default branch. CLI and direct API dispatch returned HTTP 404 and no run was created.
 
-The user authorised automatic runs only when the script, its tests or its own workflow change. The develop push filter passed 17 local branch and path checks. Live Apple checks are still manual and isolated. The delivery report records the exact push run and job results. Check the run for the matching SHA before any retry. A queued Mac job is not a failure.
+The user authorised automatic runs only when the script, its tests or its own workflow change. The develop push filter passed 17 local branch and path checks. Live Apple checks are still manual and isolated.
+
+## Hosted macOS results
+
+The [automatic run](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53259970516) registered the workflow. A second [manual dispatch](https://github.com/XxUnkn0wnxX/Scripts/actions/runs/53260092923) then succeeded through the GitHub CLI. Both ran on develop at `450cfbca0fbe6355a7f595ec196dfbbc5df836a6`. Master stayed at `75bb178`.
+
+| Native host | Automatic test time | Manual test time |
+| --- | --- | --- |
+| Intel macOS 15.8.3 | 37.90 s | 66.01 s |
+| Apple Silicon macOS 15.8.3 | 21.85 s | 20.09 s |
+| Apple Silicon macOS 26.7.3 | 26.44 s | 27.43 s |
+
+Each job reported the expected native architecture and passed all 171 tests with no skips. These are pytest timings. The optional Apple catalog and download steps stayed off in both runs. The [guide](../../../docs/shell/fetch-ios-pkgs.md) includes the tested dispatch command.
 
 ## Design decisions from review
 

@@ -34,7 +34,7 @@ The script uses macOS tools including Zsh, `curl`, `osascript` with JavaScript f
 
 Use a native Terminal on Apple Silicon. The script does not require or install Rosetta. The translation check keeps an Intel shell from misidentifying the Mac. It does not change how macOS launches mobile services.
 
-These results use Apple metadata checked on 2 January 2027. All commands ran on an Intel Mac with Big Sur 11.7.11.
+These Apple catalog and package checks ran on an Intel Mac with Big Sur 11.7.11 on 2 January 2027.
 
 | Host evaluated | What was verified |
 | --- | --- |
@@ -43,7 +43,7 @@ These results use Apple metadata checked on 2 January 2027. All commands ran on 
 | Simulated Intel High Sierra 10.13.6 | The selector chose `142-44118`, whose declared minimum is 10.13. |
 | Simulated Apple Silicon macOS 14.7 | The selector chose `142-44118` with AppleKIS. All three real packages passed separate verification on Big Sur. |
 
-The checks did not install software, restart live services or test a connected device. Older Intel systems, Apple Silicon and Rosetta still need testing on matching hardware. The script cannot establish support for a specific iPhone or iOS release, install iOS itself, or guarantee that Apple still serves a usable set for every older Mac.
+The offline suite also passed natively on Intel macOS 15.8.3 and Apple Silicon macOS 15.8.3 and 26.7.3. Those runners tested host detection and fixture-based behavior. The legacy OS and Rosetta cases remain simulated. No run installed Apple packages, restarted mobile services or tested a connected device. The script cannot establish support for a specific iPhone or iOS release, install iOS itself, or guarantee that Apple still serves a usable set for every older Mac.
 
 <details>
 <summary>🔎 How the script selects a package set</summary>
@@ -107,13 +107,13 @@ Fixtures exercise the real macOS metadata parser with generated catalogs, distri
 
 The [Fetch iOS packages workflow](../../.github/workflows/fetch-ios-pkgs.yml) runs the offline suite on pushes to `develop` that change the script, Python files under `tests/fetch_ios_pkgs/` or the workflow itself. Documentation-only changes, unrelated scripts, other branches, tags and pull request events do not trigger it. A newer qualifying push replaces an unfinished automatic run. Manual runs stay independent.
 
-Live Apple checks require a manual dispatch. GitHub [documents a default-branch requirement](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) for the **Run workflow** button. While this workflow exists only on `develop`, the button may be unavailable and an unregistered workflow can return HTTP 404.
-
-For a manual run, choose `develop` and an Apple check. Once GitHub registers the workflow, you can request the default offline run from the repository root with the GitHub CLI.
+Live Apple checks require a manual dispatch. GitHub [documents a default-branch requirement](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch) for the **Run workflow** button. While the file lives only on `develop`, use the verified GitHub CLI command from the repository root.
 
 ```sh
 gh workflow run fetch-ios-pkgs.yml --ref develop -f apple_check=offline
 ```
+
+Replace `offline` with the desired check to opt in to Apple requests.
 
 | Apple check | What runs on each Mac |
 | --- | --- |

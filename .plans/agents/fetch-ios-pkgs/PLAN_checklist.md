@@ -31,4 +31,4 @@
 | --- | --- | --- |
 | [x] | T04.01 | One script-specific manual workflow, guarded to develop, with native Mac checks, complete offline coverage, local validation and usage instructions. |
 | [x] | T04.02 | Verified the develop-only push at `67ae0a7` and both manual dispatch responses. GitHub returned HTTP 404 before a runner started. The user then authorised a scoped automatic launch. |
-| [ ] | T04.03 | Validate the restricted develop push paths and verify the resulting offline macOS run on the exact pushed commit. |
+| [x] | T04.03 | Verified filtered pushes and CLI dispatch on `450cfbc`. All three native Mac jobs passed on both runs. See the [run evidence](PLAN_handoff.md#hosted-macos-results). |
