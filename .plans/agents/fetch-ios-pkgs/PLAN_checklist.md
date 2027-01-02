@@ -32,3 +32,11 @@
 | [x] | T04.01 | One script-specific manual workflow, guarded to develop, with native Mac checks, complete offline coverage, local validation and usage instructions. |
 | [x] | T04.02 | Verified the develop-only push at `67ae0a7` and both manual dispatch responses. GitHub returned HTTP 404 before a runner started. The user then authorised a scoped automatic launch. |
 | [x] | T04.03 | Verified filtered pushes and CLI dispatch on `450cfbc`. All three native Mac jobs passed on both runs. See the [run evidence](PLAN_handoff.md#hosted-macos-results). |
+
+## G05 · Discover public catalogs without a pinned macOS release
+
+| Done | Task | Acceptance |
+| --- | --- | --- |
+| [x] | T05.01 | Dynamic Apple release discovery with optional native seed on both architectures, host fallbacks and explicit partial coverage diagnostics. |
+| [x] | T05.02 | Actual Mac eligibility is authoritative. Offline, older Zsh and live metadata checks verify fallback, incompatibility and install safety. |
+| [ ] | T05.03 | Documentation, review, develop-only publication and successful hosted CI on the published code. |

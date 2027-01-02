@@ -4,7 +4,7 @@
 
 [← Back to the toolkit](../../README.md) · [Script](../../shell/fetch-ios-pkgs.zsh) · [Offline tests](../../tests/fetch_ios_pkgs/)
 
-Find the newest complete Apple device-support package set the script can verify for this Mac. Use it to repair an existing installation or upgrade older components. It works without a connected iPhone and leaves the Mac’s software update settings alone.
+Find the newest complete Apple device-support package set the script can verify for this Mac. Use it to repair an existing installation or upgrade older components. The script downloads directly from Apple over HTTPS and installs locally. It needs internet access, but no connected iPhone, seed file or running Software Update service.
 
 > [!WARNING]
 > The default command installs system packages and attempts to restart `usbmuxd`. Wait for any active iPhone update, restore, sync or pairing to finish before running it.
@@ -30,15 +30,18 @@ Only the default mode can request administrator access. Password entry in Termin
 
 ## 🧭 Mac compatibility
 
-The script uses macOS tools including Zsh, `curl`, `osascript` with JavaScript for Automation and Foundation, `xar` and `pkgutil`. JavaScript for Automation requires OS X 10.10 or later. Apple’s package requirements can be stricter. ARM capability and Rosetta translation checks take precedence over an Intel result from `uname`.
+The script checks for macOS on Intel (`x86_64`) or Apple Silicon (`arm64`) before making requests. It uses the Mac’s built-in Zsh, `curl`, `osascript` with JavaScript for Automation and Foundation, `xar` and `pkgutil`. JavaScript for Automation requires OS X 10.10 or later. Apple’s package requirements can be stricter. ARM capability and Rosetta translation checks take precedence over an Intel result from `uname`.
 
 Use a native Terminal on Apple Silicon. The script does not require or install Rosetta. The translation check keeps an Intel shell from misidentifying the Mac. It does not change how macOS launches mobile services.
+
+**Oldest shell tested** — Zsh [5.0.5](https://github.com/apple-oss-distributions/zsh/blob/zsh-61/zsh/Config/version.mk), the version Apple shipped with OS X Yosemite. The full offline suite ran on a temporary build of that shell on Big Sur. The Mac still needs working system tools, HTTPS access and a compatible Apple package set. A new shell alone cannot provide those.
 
 These Apple catalog and package checks ran on an Intel Mac with Big Sur 11.7.11 on 2 January 2027.
 
 | Host evaluated | What was verified |
 | --- | --- |
-| Actual Intel Big Sur 11.7.11 | The preview selected `142-44118` and reported **reinstall** for CoreTypes and MobileDevice. An isolated download verified both packages. |
+| Actual Intel Big Sur 11.7.11 | Previews with and without native seed discovery selected `142-44118` and reported **reinstall** for CoreTypes and MobileDevice. An isolated download verified both packages. |
+| Simulated Intel Yosemite 10.10.5 and El Capitan 10.11.4 | No complete set qualified on 10.10.5. At the declared minimum of 10.11.4, the selector chose `012-08532`. |
 | Simulated Intel Sierra 10.12.6 | Product `012-08532` declared 10.11.4 through 10.12.6. The script downloaded and verified CoreTypes and MobileDeviceSU2 in isolation. |
 | Simulated Intel High Sierra 10.13.6 | The selector chose `142-44118`, whose declared minimum is 10.13. |
 | Simulated Apple Silicon macOS 14.7 | The selector chose `142-44118` with AppleKIS. All three real packages passed separate verification on Big Sur. |
@@ -46,13 +49,19 @@ These Apple catalog and package checks ran on an Intel Mac with Big Sur 11.7.11 
 The offline suite also passed natively on Intel macOS 15.8.3 and Apple Silicon macOS 15.8.3 and 26.7.3. Those runners tested host detection and fixture-based behavior. The legacy OS and Rosetta cases remain simulated. No run installed Apple packages, restarted mobile services or tested a connected device. The script cannot establish support for a specific iPhone or iOS release, install iOS itself, or guarantee that Apple still serves a usable set for every older Mac.
 
 <details>
-<summary>🔎 How the script selects a package set</summary>
+<summary>🔎 Where the script looks and how it selects a package set</summary>
 
-The script reads the DeveloperSeed URL from the Mac’s `SeedCatalogs.plist` and also checks Apple’s merged production catalog. It does not enroll the Mac in a beta. The production URL currently points to Apple’s macOS 27 merged index. The host URL is discovered at runtime. Apple may eventually change the index or the metadata format.
+**The seed file is optional.** Intel and Apple Silicon Macs use the same discovery process. A working native catalog never stops the public search.
 
-A usable catalog can supply candidates if the other fails. The script rejects conflicting records and tries products by newest `PostDate`, breaking ties by ascending product ID. It checks Apple’s distribution for OS bounds, allowed architectures, active components and matching package identities. It reads recognised rules without executing downloaded JavaScript. An incompatible or unverifiable candidate is skipped, so an older Mac can reach the last compatible set still listed.
+1. **Native catalog** — If available, the script reads the first valid `DeveloperSeed` URL from `SeedCatalogs.plist` in Apple’s `Seeding.framework`. It checks `Resources`, `Versions/Current/Resources` and other installed version directories. It never enrolls the Mac in a beta or changes update settings.
+2. **Public catalogs** — Each package search asks [Apple’s Software Lookup Service](https://developer.apple.com/documentation/devicemanagement/deploying-software-updates-using-declarative-management) for [public macOS versions](https://gdmf.apple.com/v2/pmv). The script takes only version numbers from `PublicAssetSets.macOS` and constructs production catalog URLs on `swscan.apple.com`. It checks up to 12 distinct families, newest first. There is no fixed list of current releases.
+3. **This Mac’s catalogs** — Even if the lookup fails or omits an older Mac, the script includes its own release family and any older compatibility alias reported by `sw_vers`. For example, Big Sur can also report `10.16`. That alias helps find catalogs. Only the true OS version and hardware determine eligibility.
+
+The script rejects conflicting records and tries the combined results by newest `PostDate`, breaking ties by ascending product ID. It checks Apple’s distribution for OS bounds, allowed architectures, active components and matching package identities. It reads recognised rules without executing downloaded JavaScript. All modes skip incompatible or unverifiable candidates. An older Mac can therefore reach the last compatible set still listed in the catalogs it could read.
 
 CoreTypes and MobileDevice must come from one product. Known filenames include `MobileDeviceOnDemand.pkg`, `MobileDeviceOnDemandPackage.pkg` and `MobileDeviceSU2.pkg`. A renamed MobileDevice package needs a matching distribution and package identity. The selected product controls AppleKIS eligibility. For example, `142-44118` activates it at macOS 13. An inactive AppleKIS is left out.
+
+**Maintenance** — New numeric macOS releases follow the same lookup automatically. Recheck discovery if Apple moves the seed file, changes its keys, or changes the public feed or catalog naming scheme. New distribution rules and package formats also need review before the script can trust them.
 
 </details>
 
@@ -76,6 +85,8 @@ If an installer fails, later installs and service recovery stop. Earlier success
 <details>
 <summary>🛠️ Troubleshooting and service recovery</summary>
 
+- **Missing seed file** — Public discovery continues automatically. No enrollment or replacement file is needed.
+- **Incomplete catalog coverage** — If Apple’s release lookup fails, the script still checks the Mac’s own catalog families and any usable seed. A failed catalog request can hide a newer set. Retry later if the result looks old. Older Macs also need working HTTPS and trusted certificates.
 - **No compatible product** — Check the source and rejection warnings. A retired catalog, unrecognised Apple rule, missing package metadata or unsupported Mac can prevent selection. The script will not assemble a set from different products.
 - **Verification failed** — Check network access, free space and macOS certificate trust. Allow space for the downloads, temporary extraction and final copies. No installation starts after a failed check.
 - **Lock already exists** — Check for another run before retrying. An interrupted run can leave `~/Downloads/.fetch-ios-pkgs.lock` or `/private/tmp/.fetch-ios-pkgs.install.lock`. Leave a lock alone while another run may still be active.
@@ -98,7 +109,7 @@ The tests use `/bin/zsh` by default. To try another installed Zsh, set `FETCH_IO
 FETCH_IOS_PKGS_ZSH=/usr/local/bin/zsh python3 -m pytest -q tests/fetch_ios_pkgs
 ```
 
-Fixtures exercise the real macOS metadata parser with generated catalogs, distributions, receipts and bundle plists. They simulate Intel, ARM and Rosetta detection, transfer failures, package trust failures, installer results and daemon recovery. The suite makes no live Apple requests or service changes. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
+Fixtures exercise the real macOS metadata parser with generated release lists, catalogs, distributions, receipts and bundle plists. They cover older and future releases, missing or stale seeds, failed lookups and incompatible offers on Intel and Apple Silicon. Other checks simulate Rosetta detection, transfer failures, package trust failures, installer results and daemon recovery. The suite makes no live Apple requests or service changes. Changing the shell still uses the host’s Foundation and system tools. Python and pytest are needed only for tests.
 
 </details>
 

@@ -33,7 +33,7 @@ Status: **completed and published to both branches on 2026-11-15**. All 83 focus
 - [x] Complete the `fetch-ios-pkgs.zsh` update, with promotion to `master` authorized by the user on 2026-09-26.
   - The [original implementation record](.plans/project-plans/completed/ios-27-package-script-plan.md) covers the September 2026 parser fix and user-reported Big Sur installation.
 - [x] Extend discovery and verification in the [January 2027 overhaul](.plans/agents/fetch-ios-pkgs/PLAN.md).
-  - Check both Apple catalogs, the Mac’s OS and hardware, and the product’s AppleKIS rules. Keep reinstalls and upgrades available while blocking downgrades.
+  - Check Apple’s public catalogs and any usable native seed against the Mac’s OS, hardware and the product’s AppleKIS rules. Keep reinstalls and upgrades available while blocking downgrades.
   - See the [guide and offline tests](docs/shell/fetch-ios-pkgs.md) for package verification, hardware coverage and remaining live validation limits.
 
 </details>

@@ -29,6 +29,12 @@ assert SCRIPT_PATH.is_file(), f"Missing script: {SCRIPT_PATH}"
 
 
 UTC = timezone.utc
+RELEASE_LOOKUP = "https://gdmf.apple.com/v2/pmv"
+CATALOG_TEMPLATE = "https://swscan.apple.com/content/catalogs/others/index-{}.merged-1.sucatalog"
+
+
+def _release_list(*versions: str) -> str:
+    return json.dumps({"PublicAssetSets": {"macOS": [{"ProductVersion": v} for v in versions]}})
 
 
 def _shell_quote(value: Path | str) -> str:
@@ -326,6 +332,9 @@ def _main_body(
     hardware_architecture: str = "x86_64",
     print_install_action: bool = False,
     embedded_mobile: Path | None = None,
+    releases: str | None = None,
+    public_catalogs: dict[str, Path] | None = None,
+    seed_root: Path | None = None,
     extra_mocks: str = "",
 ) -> str:
     catalog = _shell_quote(fixture["catalog"])
@@ -337,7 +346,20 @@ def _main_body(
     mobile_fixture = _shell_quote(fixture["mobile_fixture"])
     apple_kis_fixture = _shell_quote(fixture["apple_kis_fixture"])
     trace_path = _shell_quote(trace)
-    transfer_cases = _transfer_cases(Path(fixture["catalog"]))
+    seed_mock = (
+        f'seed_catalog_root() {{ print -r -- {_shell_quote(seed_root)}; }}'
+        if seed_root is not None else 'get_catalog_url() { print -r -- "$CATALOG_URL"; }'
+    )
+    if releases is None:
+        releases = _release_list(host_version)
+    if public_catalogs is None:
+        family = ".".join(host_version.split(".")[:2 if host_version.startswith("10.") else 1])
+        public_catalogs = {family: Path(fixture["catalog"])}
+    public_cases = "\n".join(
+        f'        {_shell_quote(CATALOG_TEMPLATE.format(key))}) cp {_shell_quote(path)} "$output"; return $? ;;'
+        for key, path in public_catalogs.items()
+    )
+    transfer_cases = _transfer_cases(*dict.fromkeys([Path(fixture["catalog"]), *public_catalogs.values()]))
 
     def metadata_path(key: str) -> str:
         digest = hashlib.sha1(str(fixture[key]).encode()).hexdigest()
@@ -371,13 +393,10 @@ HOST_VERSION={host_version_value}
 HARDWARE_ARCHITECTURE={hardware_architecture_value}
 PRINT_INSTALL_ACTION={print_install_action_value}
 
-get_catalog_url() {{
-  print -r -- "$CATALOG_URL"
-}}
-
-get_public_catalog_url() {{
-  print -r -- https://swscan.apple.com/public.plist
-}}
+{seed_mock}
+get_kernel_name() {{ print -r -- Darwin; }}
+get_macos_name() {{ print -r -- macOS; }}
+get_compat_version() {{ print -r -- "$HOST_VERSION"; }}
 
 snapshot_receipts() {{ mkdir -p "$1"; }}
 installed_root() {{ print -r -- "$HOME"; }}
@@ -418,7 +437,18 @@ curl() {{
     shift
   done
   case "$url" in
-    https://swscan.apple.com/public.plist) print -r -- "catalog-public|$url|$output" >> "$TRACE"; [[ "$FAIL_URL" == ALL_CATALOGS ]] && return 55; cp "$CATALOG_FIXTURE" "$output"; return $? ;;
+    {RELEASE_LOOKUP})
+      print -r -- "lookup|$url|$output" >> "$TRACE"
+      [[ "$FAIL_URL" == "$url" ]] && return 55
+      print -rn -- {_shell_quote(releases)} > "$output"
+      return $? ;;
+    https://swscan.apple.com/content/catalogs/others/index-*.merged-1.sucatalog)
+      print -r -- "catalog-public|$url|$output" >> "$TRACE"
+      [[ "$FAIL_URL" == ALL_CATALOGS || "$FAIL_URL" == "$url" ]] && return 55
+      case "$url" in
+{public_cases}
+      esac
+      return 44 ;;
     https://swdist.apple.com/*) print -r -- "metadata|$url|$output" >> "$TRACE" ;;
     *) print -r -- "curl|$url|$output" >> "$TRACE" ;;
   esac
@@ -1646,6 +1676,176 @@ def test_main_falls_back_to_public_catalog_when_seed_fetch_fails(tmp_path: Path)
     assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
 
 
+def _public_requests(trace: Path) -> list[str]:
+    return [line.split("|")[1] for line in _trace_lines(trace) if line.startswith("catalog-public|")]
+
+
+@pytest.mark.parametrize("seed_present", (True, False))
+def test_global_discovery_checks_future_public_releases_with_or_without_seed(tmp_path: Path, seed_present: bool):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "global.trace"
+    products = {
+        "arm-only": _fixture_product("arm", _utc(2030, 3, 1)),
+        "new-os": _fixture_product("new-os", _utc(2030, 2, 1)),
+        "compatible": _fixture_product("compatible", _utc(2030, 1, 1)),
+    }
+    future = _write_catalog(tmp_path / "future.plist", products)
+    (tmp_path / "future-arm-only.dist").write_text(
+        _distribution(products["arm-only"]["Packages"], architectures="arm64")
+    )
+    (tmp_path / "future-new-os.dist").write_text(
+        _distribution(products["new-os"]["Packages"], minimum="13.0")
+    )
+    empty = _write_catalog(tmp_path / "empty.plist")
+    root = tmp_path / "Seeding.framework"
+    if seed_present:
+        seed = root / "Versions/B/Resources/SeedCatalogs.plist"
+        seed.parent.mkdir(parents=True)
+        seed.write_bytes(plistlib.dumps({"DeveloperSeed": fixture["catalog_url"]}, fmt=plistlib.FMT_BINARY))
+    body = _main_body(
+        fixture, trace, ("--dry-run",),
+        releases=_release_list("11.7.11", "43.2", "100.0", "43.10", "12.5"),
+        public_catalogs={"43": future, "12": empty, "11": empty},
+        seed_root=root,
+    )
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "Selected product: compatible" in result.stdout and "AppleKIS URL:" not in result.stdout
+    assert "Unsupported host architecture x86_64" in result.stderr
+    assert "Incompatible macOS 11.7.11" in result.stderr
+    assert "production catalog 100 unavailable" in result.stderr
+    assert _public_requests(trace) == [CATALOG_TEMPLATE.format(v) for v in ("100", "43", "12", "11")]
+    lines = _trace_lines(trace)
+    assert sum(line.startswith("lookup|") for line in lines) == 1
+    assert [line.split("|")[1] for line in lines if line.startswith("curl|")] == (
+        [fixture["catalog_url"]] if seed_present else []
+    )
+    assert not any(line.startswith(("install|", "restart", "sudo|")) for line in lines)
+    assert not (tmp_path / "home/Downloads").exists()
+
+
+@pytest.mark.parametrize("failure", ("unavailable", "malformed", "wrong-platform"))
+def test_global_discovery_uses_compat_alias_when_seed_and_lookup_are_unusable(tmp_path: Path, failure: str):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "alias.trace"
+    empty = _write_catalog(tmp_path / "empty.plist")
+    bad_seed = tmp_path / "Resources/SeedCatalogs.plist"
+    bad_seed.parent.mkdir()
+    bad_seed.write_bytes(b"malformed seed")
+    body = _main_body(
+        fixture, trace, ("--dry-run",),
+        releases='{"PublicAssetSets":{"iOS":[{"ProductVersion":"51.3"}]}}' if failure == "wrong-platform" else "{",
+        fail_url=RELEASE_LOOKUP if failure == "unavailable" else None,
+        public_catalogs={"11": empty, "10.16": Path(fixture["catalog"])},
+        seed_root=tmp_path, extra_mocks="get_compat_version() { print 10.16; }",
+    )
+    # The real OS qualifies, while substituting the alias as the target would fail.
+    packages = plistlib.loads(Path(fixture["catalog"]).read_bytes())["Products"]["142-23719"]["Packages"]
+    (tmp_path / "catalog-142-23719.dist").write_text(_distribution(packages, minimum="11.0"))
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "Selected product: 142-23719" in result.stdout and "AppleKIS URL:" not in result.stdout
+    assert "Apple release" in result.stderr and "no usable native" in result.stderr
+    assert _public_requests(trace) == [CATALOG_TEMPLATE.format(v) for v in ("11", "10.16")]
+
+
+@pytest.mark.parametrize("seed_present", (False, True))
+@pytest.mark.parametrize(("host", "arch", "family", "name"), (
+    ("10.11.4", "x86_64", "10.11", "Mac OS X"),
+    ("10.12.6", "x86_64", "10.12", "Mac OS X"),
+    ("11.0.1", "arm64", "11", "macOS"),
+    ("15.8.5", "x86_64", "15", "macOS"),
+    ("43.0", "arm64", "43", "macOS"),
+))
+def test_global_discovery_keeps_host_absent_from_release_list(
+    tmp_path: Path, host: str, arch: str, family: str, name: str, seed_present: bool,
+):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "host.trace"
+    root = tmp_path / "Seeding.framework"
+    host_catalog = Path(fixture["catalog"])
+    empty = _write_catalog(tmp_path / "empty.plist")
+    if seed_present:
+        seed = root / "Resources/SeedCatalogs.plist"
+        seed.parent.mkdir(parents=True)
+        seed.write_bytes(plistlib.dumps({"DeveloperSeed": fixture["catalog_url"]}))
+        fixture["catalog"] = empty
+    body = _main_body(
+        fixture, trace, ("--dry-run",), host_version=host, hardware_architecture=arch,
+        releases=_release_list("55.1"),
+        public_catalogs={"55": empty, family: host_catalog}, seed_root=root,
+        extra_mocks=f"""get_compat_version() {{ return 1; }}
+get_macos_name() {{ print -r -- {_shell_quote(name)}; }}""",
+    )
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert ("DeveloperSeed: " in result.stdout) == seed_present
+    assert _public_requests(trace) == [CATALOG_TEMPLATE.format(v) for v in ("55", family)]
+    assert "Selected product: 142-23719" in result.stdout
+    assert ("AppleKIS URL:" in result.stdout) == (family in ("15", "43"))
+
+
+def test_global_discovery_keeps_a_newer_compatible_seed_on_apple_silicon(tmp_path: Path):
+    fixture = _main_fixture(tmp_path)
+    older = _write_catalog(tmp_path / "public.plist", {"older": _fixture_product("older", _utc(2024, 1, 1))})
+    trace = tmp_path / "seed.trace"
+    body = _main_body(fixture, trace, ("--dry-run",), host_version="26.1", hardware_architecture="arm64",
+                      public_catalogs={"26": older})
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "Selected product: 142-23719" in result.stdout and "AppleKIS URL:" in result.stdout
+    assert _public_requests(trace) == [CATALOG_TEMPLATE.format("26")]
+
+
+@pytest.mark.parametrize("args", ((), ("--download-only",), ("--dry-run",)))
+def test_global_discovery_never_bypasses_host_eligibility(tmp_path: Path, args: tuple[str, ...]):
+    fixture = _main_fixture(tmp_path)
+    trace = tmp_path / "blocked.trace"
+    product = _fixture_product("legacy", _utc(2026, 9, 1))
+    legacy = _write_catalog(tmp_path / "legacy.plist", {"legacy": product})
+    (tmp_path / "legacy-legacy.dist").write_text(_distribution(product["Packages"], maximum="10.12.6"))
+    body = _main_body(fixture, trace, args, releases=_release_list("10.12.6"),
+                      public_catalogs={"10.12": legacy, "11": _write_catalog(tmp_path / "empty.plist")},
+                      seed_root=tmp_path / "missing", extra_mocks="get_compat_version() { print 10.12.6; }")
+    result = _run_zsh(body, cwd=tmp_path)
+    assert result.returncode != 0 and "Incompatible macOS 11.7.11" in result.stderr
+    assert not any(line.startswith(("curl|", "install|", "restart", "sudo|")) for line in _trace_lines(trace))
+    assert not (tmp_path / "home/Downloads").exists()
+
+
+@pytest.mark.parametrize("mock", (
+    "get_kernel_name() { print Linux; }",
+    "get_kernel_name() { print Darwin; return 1; }",
+    "get_macos_name() { print iOS; }",
+    "get_macos_name() { return 1; }",
+    "get_macos_version() { print 10.012; }",
+    "get_macos_version() { print 10.9.5; }",
+    "get_macos_version() { print 10.15.7; }\nget_hardware_architecture() { print arm64; }",
+))
+def test_global_discovery_rejects_unknown_or_inconsistent_hosts_before_fetch(tmp_path: Path, mock: str):
+    trace = tmp_path / "bad-host.trace"
+    result = _run_zsh(_main_body(_main_fixture(tmp_path), trace, extra_mocks=mock), cwd=tmp_path)
+    assert result.returncode != 0 and not trace.exists()
+    assert not (tmp_path / "home/Downloads").exists()
+
+
+def test_public_keys_bound_unique_numeric_families_and_keep_host_and_alias(tmp_path: Path):
+    lookup = tmp_path / "releases.json"
+    data = json.loads(_release_list(*(f"{i}.1" for i in range(90, 105)), "104.2"))
+    data["PublicAssetSets"]["macOS"].extend([
+        None, {}, {"ProductVersion": 123}, {"ProductVersion": "110.1/../../bad"},
+        {"ProductVersion": "112\n115"}, {"ProductVersion": "119.01"}, {"ProductVersion": "10"},
+        {"ProductVersion": "https://example.invalid/200.0"},
+    ])
+    data["AssetSets"] = {"macOS": [{"ProductVersion": "222.0"}]}
+    data["PublicAssetSets"]["iOS"] = [{"ProductVersion": "333.0"}]
+    lookup.write_text(json.dumps(data), encoding="utf-8")
+    result = _run_zsh(f"read_catalog_data public-keys {_shell_quote(lookup)} 11.7.11 10.16", cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [str(i) for i in range(104, 92, -1)] + ["11", "10.16"]
+    assert "malformed" in result.stderr and "Limiting" in result.stderr
+
+
 def test_installer_failure_stops_before_service_restart(tmp_path: Path):
     fixture = _main_fixture(tmp_path)
     trace = tmp_path / "installer-failure.trace"
@@ -1737,14 +1937,23 @@ get_hardware_architecture
 @pytest.mark.parametrize("readable_case", ("first", "current", "versioned", "missing"))
 def test_seed_catalog_locator_uses_readable_paths_in_order(tmp_path: Path, readable_case: str):
     trace = tmp_path / "seed-locator.trace"
+    root = tmp_path / "Seeding.framework"
+    first_path = str(root / "Resources/SeedCatalogs.plist")
+    current_path = str(root / "Versions/Current/Resources/SeedCatalogs.plist")
+    versioned_path = str(root / "Versions/A/Resources/SeedCatalogs.plist")
+    # Keep the ordering check independent of the test runner's real framework.
+    for seed in (first_path, current_path, versioned_path):
+        Path(seed).parent.mkdir(parents=True)
+        Path(seed).touch()
     body = f"""
 TRACE={_shell_quote(trace)}
+seed_catalog_root() {{ print -r -- {_shell_quote(root)}; }}
 seed_catalog_readable() {{
   print -r -- "check|$1" >> "$TRACE"
   case "{readable_case}:$1" in
-    first:/System/Library/PrivateFrameworks/Seeding.framework/Resources/*) return 0 ;;
-    current:/System/Library/PrivateFrameworks/Seeding.framework/Versions/Current/*) return 0 ;;
-    versioned:/System/Library/PrivateFrameworks/Seeding.framework/Versions/A/*) return 0 ;;
+    first:*/Seeding.framework/Resources/*) return 0 ;;
+    current:*/Seeding.framework/Versions/Current/*) return 0 ;;
+    versioned:*/Seeding.framework/Versions/A/*) return 0 ;;
     *) return 1 ;;
   esac
 }}
@@ -1754,13 +1963,9 @@ get_catalog_url
     result = _run_zsh(body, cwd=tmp_path)
     lines = _trace_lines(trace)
     paths = [line.split("|", 1)[1] for line in lines]
-    first_path = "/System/Library/PrivateFrameworks/Seeding.framework/Resources/SeedCatalogs.plist"
-    current_path = "/System/Library/PrivateFrameworks/Seeding.framework/Versions/Current/Resources/SeedCatalogs.plist"
-    versioned_path = "/System/Library/PrivateFrameworks/Seeding.framework/Versions/A/Resources/SeedCatalogs.plist"
     if readable_case == "missing":
         assert result.returncode != 0
-        assert "Could not locate a readable SeedCatalogs.plist." in result.stderr
-        assert result.stdout == ""
+        assert result.stdout == result.stderr == ""
         assert paths == [first_path, current_path, versioned_path]
     else:
         assert result.returncode == 0, result.stderr
@@ -1970,12 +2175,31 @@ snapshot_receipts "$PWD/snapshot"
         assert sorted(p.stem for p in (tmp_path / "snapshot").iterdir()) == sorted(ids)
 
 
+def test_extract_package_info_with_native_xar_and_local_array(tmp_path: Path):
+    # Main-mode fixtures replace the archive reader. Exercise its actual Zsh
+    # array handling on an inert two-entry XAR, without running an installer.
+    (tmp_path / "PackageInfo").write_text("<pkg-info/>")
+    (tmp_path / "Payload").write_bytes(b"fixture")
+    staging = tmp_path / "staged"
+    staging.mkdir()
+    result = _run_zsh(
+        '/usr/bin/xar -cf fixture.xar PackageInfo Payload && extract_package_info "$PWD/fixture.xar" "$PWD/staged"',
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (staging / "PackageInfo").read_text() == "<pkg-info/>"
+    assert not (staging / "Payload").exists()
+
+
 def test_download_transport_rejects_other_origins_and_sets_bounded_https_options(tmp_path: Path):
     result = _run_zsh(
         r'''
 curl() { print -rl -- "$@"; }
 fetch_apple_file https://swcdn.apple.com.example.invalid/a.pkg rejected && exit 92
 fetch_apple_file http://swcdn.apple.com/a.pkg rejected && exit 93
+fetch_apple_file https://gdmf.apple.com/v2/pmv/other rejected && exit 94
+fetch_apple_file https://gdmf.apple.com/v2/pmv rejected 42 && exit 95
+fetch_apple_file https://gdmf.apple.com/a.pkg rejected && exit 96
 fetch_apple_file https://swcdn.apple.com/a.pkg staged 42
 ''', cwd=tmp_path,
     )

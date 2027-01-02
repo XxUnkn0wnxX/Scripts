@@ -14,7 +14,7 @@ No arguments     Verify versions, download packages, install CoreTypes then
 -h, --help       Show this help without fetching anything.
 
 Equal versions reinstall. Downgrades or uncertain comparisons block installation.
-The system's SeedCatalogs.plist is read only. Requires macOS 10.10 or later
+The system's SeedCatalogs.plist is optional and read only. Requires OS X 10.10 or later
 with JavaScript for Automation and Foundation available through osascript.
 Apple packages have their own macOS requirements; see docs/shell/fetch-ios-pkgs.md.
 USAGE
@@ -22,9 +22,9 @@ USAGE
 
 # JXA/Foundation keeps plist and XML parsing native, including on older Macs.
 # All downloaded code is data. Match only known Apple distribution predicates.
-read_catalog_data() {
-  local output
-  output="$(/usr/bin/osascript -l JavaScript - "$@" <<'JXA'
+# Zsh 5.0.5 misparses quotes and parentheses in a heredoc inside $(...).
+run_catalog_parser() {
+  /usr/bin/osascript -l JavaScript - "$@" <<'JXA'
 ObjC.import('Foundation');
 
 function fail(message) { throw new Error(message); }
@@ -102,6 +102,51 @@ function packageInfo(pkg) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*\.pkg$/.test(name)) return null;
     return {name:name, url:appleURL(pkg.URL), meta:appleURL(pkg.MetadataURL),
             size:pkg.Size, digest:pkg.Digest};
+}
+
+// The lookup service supplies versions only. Never use a URL or an eligibility
+// decision from the release list. Apple's OS X indexes use major.minor keys.
+function publicCatalogKeys(file, host, compat) {
+    function releaseKey(version) {
+        if (typeof version !== 'string' ||
+            !/^[1-9][0-9]{1,3}(?:\.(?:0|[1-9][0-9]{0,3})){0,3}$/.test(version)) return null;
+        var parts = version.split('.');
+        if (parts[0] === '10') return parts.length > 1 ? parts.slice(0, 2).join('.') : null;
+        return parts[0];
+    }
+    var keys = [], limit = 12;
+    function add(key) {
+        if (key && keys.indexOf(key) === -1) keys.push(key);
+    }
+    if (file) {
+        try {
+            var data = JSON.parse(readText(file));
+            var releases = data && data.PublicAssetSets && data.PublicAssetSets.macOS;
+            check(Array.isArray(releases), 'Missing public macOS releases');
+            var invalid = false, families = Object.create(null);
+            releases.forEach(function (release) {
+                var key = dict(release) && releaseKey(release.ProductVersion);
+                if (key) families[key] = true;
+                else invalid = true;
+            });
+            keys = Object.keys(families);
+            check(keys.length, 'No usable public macOS releases');
+            if (invalid) warn('Ignored malformed Apple release records. Catalog coverage may be incomplete.');
+            keys.sort(function (a, b) { return compare(b, a); });
+            if (keys.length > limit) {
+                warn('Limiting public discovery to the newest ' + limit + ' release families plus this Mac.');
+                keys.length = limit;
+            }
+        } catch (e) {
+            warn('Cannot read Apple release information. Public discovery is limited to this Mac’s catalog families.');
+        }
+    }
+    // Keep both outside the lookup limit. A system compatibility alias is a
+    // catalog key only and must never be used as the target OS version.
+    add(releaseKey(host));
+    var alias = releaseKey(compat);
+    if (alias && compare(compat, host) < 0) add(alias);
+    return keys.join('\n');
 }
 
 function candidates(dir, catalogs) {
@@ -492,6 +537,7 @@ function perform(argv) {
         var url = appleURL(plist(argv[1]).DeveloperSeed);
         check(url && /^https:\/\/swscan\.apple\.com\//.test(url), 'Missing or invalid DeveloperSeed catalog URL.');
         return url.replace(/\.gz$/, '');
+    case 'public-keys': return publicCatalogKeys(argv[1], argv[2], argv[3]);
     case 'candidates': return candidates(argv[1], argv.slice(2));
     case 'receipts': splitReceipts(argv[1]); return;
     case 'resolve': return resolve(argv[1], argv[2], argv[3], argv[4]);
@@ -507,7 +553,11 @@ function run(argv) {
     catch (e) { return 'REJECT: ' + e.message; }
 }
 JXA
-  )" || return $?
+}
+
+read_catalog_data() {
+  local output
+  output="$(run_catalog_parser "$@")" || return $?
   if [[ "$output" == 'REJECT: '* ]]; then
     print -ru2 -- "${output#REJECT: }"
     return 1
@@ -515,16 +565,20 @@ JXA
   [[ -z "$output" ]] || print -r -- "$output"
 }
 
+seed_catalog_root() { print -r -- /System/Library/PrivateFrameworks/Seeding.framework; }
+
 seed_catalog_readable() {
   [[ -f "$1" && -r "$1" ]]
 }
 
 get_catalog_url() {
-  local candidate url
-  local -a candidates=(
-    /System/Library/PrivateFrameworks/Seeding.framework/Resources/SeedCatalogs.plist
-    /System/Library/PrivateFrameworks/Seeding.framework/Versions/Current/Resources/SeedCatalogs.plist
-    /System/Library/PrivateFrameworks/Seeding.framework/Versions/A/Resources/SeedCatalogs.plist
+  local candidate url root
+  root="$(seed_catalog_root)" || return 1
+  local -aU candidates
+  candidates=(
+    "$root/Resources/SeedCatalogs.plist"
+    "$root/Versions/Current/Resources/SeedCatalogs.plist"
+    "$root"/Versions/*/Resources/SeedCatalogs.plist(N)
   )
   for candidate in "${candidates[@]}"; do
     if seed_catalog_readable "$candidate" && url="$(read_catalog_data seed "$candidate")" && [[ -n "$url" ]]; then
@@ -532,13 +586,16 @@ get_catalog_url() {
       return 0
     fi
   done
-  print -u2 -- 'Could not locate a readable SeedCatalogs.plist.'
   return 1
 }
 
 get_macos_version() {
   SYSTEM_VERSION_COMPAT=0 /usr/bin/sw_vers -productVersion
 }
+
+get_macos_name() { SYSTEM_VERSION_COMPAT=0 /usr/bin/sw_vers -productName; }
+get_kernel_name() { /usr/bin/uname -s; }
+get_compat_version() { SYSTEM_VERSION_COMPAT=1 /usr/bin/sw_vers -productVersion; }
 
 print_password_visibility_notice() {
   if (( EUID == 0 )); then
@@ -598,22 +655,34 @@ is_valid_product_version() {
 
   [[ -n "$value" && "$value" != .* && "$value" != *. && "$value" != *..* ]] || return 1
   components=("${(s:.:)value}")
-  (( ${#components} >= 2 )) || return 1
+  (( ${#components} >= 2 && ${#components} <= 4 )) || return 1
+  [[ "$components[1]" == [1-9]<-> ]] || return 1
   for component in "${components[@]}"; do
-    [[ "$component" == <-> ]] || return 1
+    [[ "$component" == <-> && "$component" != 0<-> && ${#component} -le 4 ]] || return 1
   done
 }
 
-# Compare the native seed with a known merged production catalog. The latter
-# includes current device support even when older native catalogs omit it.
-get_public_catalog_url() {
-  print -r -- 'https://swscan.apple.com/content/catalogs/others/index-27-26-15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog'
+# Consult Apple even after a native hit. Older catalogs can omit compatible builds.
+get_public_catalog_keys() {
+  local lookup="$1/releases.json" compat
+  if ! fetch_apple_file 'https://gdmf.apple.com/v2/pmv' "$lookup"; then
+    print -u2 -- 'Warning: Apple release lookup unavailable. Public discovery is limited to this Mac’s catalog families.'
+    lookup=''
+  fi
+  compat="$(get_compat_version 2>/dev/null)" || compat=''
+  read_catalog_data public-keys "$lookup" "$2" "$compat"
 }
 
 fetch_apple_file() {
   local url="$1" out="$2" limit="${3:-33554432}" timeout=90
-  local -a display=(-sS)
+  local -a display
+  display=(-sS)
   case "$url" in
+    https://gdmf.apple.com/v2/pmv)
+      (( $# == 2 )) || return 1
+      limit=2097152
+      timeout=20
+      ;;
     https://(swscan|swdist|swcdn|updates.cdn).apple.com/*) ;;
     *) print -u2 -- 'Refusing an untrusted download URL.'; return 1 ;;
   esac
@@ -704,7 +773,8 @@ extract_package_info() {
   # archived data against the signed table without running package scripts.
   local entry listing
   listing="$(/usr/bin/xar -tf "$1")" || return 1
-  local -a files=("${(@f)listing}")
+  local -a files
+  files=("${(@f)listing}")
   [[ "${files[(Ie)Payload]}" != 0 && "${files[(Ie)PackageInfo]}" != 0 ]] || return 1
   for entry in "${files[@]}"; do
     [[ "$entry" == (PackageInfo|Payload|Bom|Scripts) ]] || return 1
@@ -1015,16 +1085,27 @@ fetch_ios_pkgs_main() (
 
   local PATH=/usr/bin:/bin:/usr/sbin:/sbin
   umask 077
-  local macos_version hardware_architecture catalog_url public_url selection work_dir
+  local kernel_name macos_name macos_version hardware_architecture catalog_url public_url selection work_dir
+  local public_keys key public_file
   local target_dir="$HOME/Downloads" download_dir='' publish_dir='' lock_dir='' install_lock='' pending_lock
   local -a selected catalogs INSTALLER_CMD LAUNCHCTL_CMD names urls sizes digests roles
   local pkg_name pkg_url size digest index mobile_name apple_kis_url=''
+  if ! kernel_name="$(get_kernel_name)" || [[ "$kernel_name" != Darwin ]] || ! macos_name="$(get_macos_name)" ||
+     [[ "$macos_name" != (macOS|'Mac OS X'|'Mac OS X Server'|'OS X') ]]; then
+    print -u2 -- 'Could not verify a macOS host. Refusing to select device support packages.'
+    return 1
+  fi
   if ! macos_version="$(get_macos_version)" || ! is_valid_product_version "$macos_version"; then
     print -u2 -- "Failed to determine a valid macOS product version."
     return 1
   fi
+  if [[ "$macos_version" == 10.[0-9](|.*) ]]; then
+    print -u2 -- 'This script requires OS X 10.10 or later for JavaScript for Automation.'
+    return 1
+  fi
   if ! hardware_architecture="$(get_hardware_architecture)" ||
-     [[ "$hardware_architecture" != arm64 && "$hardware_architecture" != x86_64 ]]; then
+     [[ "$hardware_architecture" != arm64 && "$hardware_architecture" != x86_64 ]] ||
+     [[ "$hardware_architecture" == arm64 && "$macos_version" == 10.* ]]; then
     print -u2 -- "Failed to determine a supported hardware architecture."
     return 1
   fi
@@ -1044,15 +1125,20 @@ fetch_ios_pkgs_main() (
       print -u2 -- 'Warning: native catalog unavailable.'
     fi
   else
-    print -u2 -- 'Warning: no usable native DeveloperSeed URL.'
+    print -u2 -- 'Optional seed catalog skipped: no usable native DeveloperSeed URL. Checking public catalogs.'
   fi
-  public_url="$(get_public_catalog_url)" || return 1
-  print -r -- "Production: $public_url"
-  if fetch_apple_file "$public_url" "$work_dir/public.plist"; then
-    catalogs+=("$work_dir/public.plist")
-  else
-    print -u2 -- 'Warning: production catalog unavailable.'
-  fi
+  public_keys="$(get_public_catalog_keys "$work_dir" "$macos_version")" || return 1
+  for key in "${(@f)public_keys}"; do
+    [[ "$key" == (<->|10.<->) ]] || return 1
+    public_url="https://swscan.apple.com/content/catalogs/others/index-$key.merged-1.sucatalog"
+    public_file="$work_dir/public-$key.plist"
+    print -r -- "Production: $public_url"
+    if fetch_apple_file "$public_url" "$public_file"; then
+      catalogs+=("$public_file")
+    else
+      print -u2 -- "Warning: production catalog $key unavailable. Catalog coverage may be incomplete."
+    fi
+  done
   (( ${#catalogs} )) || { print -u2 -- 'No Apple catalogs available.'; return 1; }
 
   selection="$(select_catalog_product "$work_dir" "$macos_version" "$hardware_architecture" "${catalogs[@]}")" || return 1

@@ -38,3 +38,13 @@ The requested follow-up is limited to this script on `develop`. Keep future test
 | T04.01 | Add one manually dispatched GitHub Actions workflow with a develop-only job guard. Check native Intel and Apple Silicon execution, syntax and the existing offline suite. Guard against skipped coverage. Document manual use and verify the configuration locally. |
 | T04.02 | Push only develop and request a manual run at the published revision. Observe the matching jobs through completion if GitHub accepts the request. Report a registration failure separately from runner failures. Keep master and the default branch setting unchanged. |
 | T04.03 | Per the follow-up request, also allow offline runs on develop pushes limited to the script, its Python tests or this workflow. Leave unrelated changes and documentation outside the trigger. Keep live Apple checks manual. Verify the exact pushed run through completion. |
+
+## G05 · Discover public catalogs without a pinned macOS release
+
+Keep direct Apple downloads and the local installation path. The Mac’s true system version and hardware decide eligibility, even when discovery consults another OS family.
+
+| Task | Work and acceptance criteria |
+| --- | --- |
+| T05.01 | Treat local DeveloperSeed discovery as optional across Intel and Apple Silicon. Replace the pinned public release chain with validated Apple Software Lookup Service versions and independent host-derived catalogs. Keep identifiers, sources and request count bounded. Warn when coverage is incomplete. |
+| T05.02 | Require a supported Mac host before discovery. Preserve all distribution, architecture, receipt and package checks. Cover missing, stale and malformed sources, legacy and future releases, older Zsh behavior and refusal of incompatible offers with offline tests and metadata-only checks. |
+| T05.03 | Update the guide, review the changes, push only develop and verify the native macOS CI jobs on the pushed revision. |
